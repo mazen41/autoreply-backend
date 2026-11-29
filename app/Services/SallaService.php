@@ -1991,24 +1991,53 @@ class SallaService
         $products   = $productsResponse['data'] ?? [];
         $pagination = $productsResponse['pagination'] ?? [];
 
+        $items = [];
+        $seenIds = [];
+        foreach (array_slice($products, 0, 50) as $product) {
+            if (!is_array($product)) {
+                continue;
+            }
+            $id = (string) ($product['id'] ?? '');
+            if ($id !== '' && isset($seenIds[$id])) {
+                continue;
+            }
+            if ($id !== '') {
+                $seenIds[$id] = true;
+            }
+
+            $rawName = $product['name'] ?? 'Unknown';
+            $name = is_string($rawName)
+                ? $rawName
+                : (string) ($rawName['en'] ?? $rawName['ar'] ?? $rawName['name'] ?? 'Unknown');
+            $rawPrice = $product['price'] ?? null;
+            $price = is_array($rawPrice) ? ($rawPrice['amount'] ?? $rawPrice['value'] ?? null) : $rawPrice;
+            if ($price === null) {
+                foreach (['sale_price', 'regular_price'] as $priceKey) {
+                    $candidate = $product[$priceKey] ?? null;
+                    $price = is_array($candidate) ? ($candidate['amount'] ?? $candidate['value'] ?? null) : $candidate;
+                    if ($price !== null) break;
+                }
+            }
+            $currency = is_array($rawPrice)
+                ? ($rawPrice['currency_code'] ?? $rawPrice['currency'] ?? 'SAR')
+                : ($product['currency'] ?? 'SAR');
+            $items[] = [
+                'id' => $product['id'] ?? null,
+                'sku' => $product['sku'] ?? null,
+                'name' => trim($name) !== '' ? trim($name) : 'Unknown',
+                'price' => $price,
+                'currency' => $currency,
+                'quantity' => $product['quantity'] ?? $product['stock_quantity'] ?? null,
+                'image_url' => $this->extractImageUrl($product),
+            ];
+        }
+
         return [
             'total_count'    => $pagination['total'] ?? count($products),
             'returned_count' => count($products),
             'per_page'       => $pagination['per_page'] ?? null,
             'current_page'   => $pagination['current_page'] ?? null,
-            'items'          => array_map(function ($p) {
-                $imageUrl = $this->extractImageUrl($p);
-                
-                return [
-                    'id'       => $p['id']   ?? null,
-                    'sku'      => $p['sku']  ?? null,
-                    'name'     => $p['name'] ?? 'Unknown',
-                    'price'    => $p['price']['amount']       ?? $p['price'] ?? null,
-                    'currency' => $p['price']['currency_code'] ?? 'SAR',
-                    'quantity' => $p['quantity'] ?? null,
-                    'image_url'=> $imageUrl,
-                ];
-            }, array_slice($products, 0, 10)),
+            'items'          => array_slice($items, 0, 10),
         ];
     }
 

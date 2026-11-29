@@ -754,8 +754,11 @@ class ProcessAutoReply implements ShouldQueue
         $orderStatusKeywords = [
             'order status', 'status of my order', 'track my order', 'track order',
             'where is my order', 'where is the order', 'when will my order',
+            'shipping status', 'delivery status', 'track my shipment', 'track shipment',
+            'where is my package', 'where is my shipment', 'where is my delivery',
             'was my order placed', 'was the order submitted', 'did my order go through', 'is my order confirmed', 'verify my order', 'check my order',
             'حالة الطلب', 'حالة طلبي', 'تتبع الطلب', 'تتبع طلبي', 'وين طلبي', 'فين طلبي',
+            'حالة الشحنة', 'حالة الشحن', 'حالة التوصيل', 'وين الشحنة', 'فين الشحنة', 'أين الشحنة', 'اين الشحنة', 'تتبع الشحنة', 'تتبع الطلبية',
             'أين طلبي', 'اين طلبي', 'متى يوصل طلبي', 'متى يصل الطلب', 'هل تم إرسال طلبي', 'هل تم ارسال طلبي', 'هل تأكد طلبي', 'هل تأكد الطلب',
         ];
         // Keywords that indicate customer wants to PLACE a new order / buy a SPECIFIC item.
@@ -842,7 +845,7 @@ class ProcessAutoReply implements ShouldQueue
         // such as "what is my order status?" and sent them down the store-wide
         // order-list path. Explicit status/tracking requests always win.
         $isExplicitOrderStatusRequest = (bool) preg_match(
-            '/\b(?:order\s+)?status\b|\bwhere\s+(?:is|are)\s+(?:my|the)\s+orders?\b|\bwhen\s+will\s+(?:my|the)\s+order\b|\btrack(?:ing)?\s+(?:my\s+|the\s+)?orders?\b|\b(?:was\s+(?:my|the)\s+order\s+(?:placed|submitted)|did\s+my\s+order\s+go\s+through|is\s+my\s+order\s+confirmed|(?:verify|check)\s+my\s+order)\b|(?:حالة\s*(?:الطلب|طلبي)|وين\s*(?:طلبي|الطلب)|فين\s*(?:طلبي|الطلب)|أين\s*(?:طلبي|الطلب)|اين\s*(?:طلبي|الطلب)|متى\s*(?:يوصل|يصل)\s*(?:طلبي|الطلب)|تتبع\s*(?:طلبي|الطلب)|هل\s*(?:تم\s*(?:إرسال|ارسال|تأكيد|تاكيد)|تأكد)\s*(?:طلبي|الطلب))/iu',
+            '/\b(?:order\s+)?status\b|\bwhere\s+(?:is|are)\s+(?:my|the)\s+orders?\b|\bwhen\s+will\s+(?:my|the)\s+order\b|\btrack(?:ing)?\s+(?:my\s+|the\s+)?orders?\b|\b(?:shipping|delivery)\s+status\b|\bwhere\s+is\s+(?:my\s+)?(?:package|shipment|delivery)\b|\btrack(?:ing)?\s+(?:my\s+)?shipment\b|\b(?:was\s+(?:my|the)\s+order\s+(?:placed|submitted)|did\s+my\s+order\s+go\s+through|is\s+my\s+order\s+confirmed|(?:verify|check)\s+my\s+order)\b|(?:حالة\s*(?:الطلب|طلبي|الشحنة|الشحن|التوصيل)|وين\s*(?:طلبي|الطلب|الشحنة)|فين\s*(?:طلبي|الطلب|الشحنة)|أين\s*(?:طلبي|الطلب|الشحنة)|اين\s*(?:طلبي|الطلب|الشحنة)|متى\s*(?:يوصل|يصل)\s*(?:طلبي|الطلب)|تتبع\s*(?:طلبي|الطلب|الشحنة|الطلبية)|هل\s*(?:تم\s*(?:إرسال|ارسال|تأكيد|تاكيد)|تأكد)\s*(?:طلبي|الطلب))/iu',
             $message->content
         );
         $isOrderAggregate = !$isExplicitOrderStatusRequest && (
@@ -2126,8 +2129,11 @@ class ProcessAutoReply implements ShouldQueue
                                 // 3d/3e: reply is a token that appears in the label OR
                                 // the label is a token that appears in the reply.
                                 // Guard: token must be a whole word boundary.
-                                $selWords   = explode(' ', $selCompact);
-                                $labelWords = explode(' ', $nv['compact']);
+                                // Compare the human-readable tokens, not the
+                                // compact variant ("42l"). This lets a reply
+                                // such as "M" match the M token in "40 - M".
+                                $selWords   = explode(' ', $selText);
+                                $labelWords = explode(' ', $nv['normed']);
                                 foreach ($selWords as $sw) {
                                     if ($sw !== '' && in_array($sw, $labelWords, true)) {
                                         $labelHits[] = $nv['id'];

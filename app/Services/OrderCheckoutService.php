@@ -472,7 +472,7 @@ class OrderCheckoutService
         $extractedShortAddress = null;
         if (!empty($parsedAddressExtras['short_address'])) {
             $extractedShortAddress = strtoupper((string) $parsedAddressExtras['short_address']);
-        } elseif (preg_match('/(?:short address|national address|العنوان المختصر)\s*(?:(?:is|equals?)\s+|[:#-]\s*)?([A-Z0-9]{4,12})/iu', $incomingText, $shortAddressMatch)) {
+        } elseif (preg_match('/(?:short\s+(?:national\s+)?address|national\s+(?:short\s+)?address(?:\s+(?:code|number))?|العنوان\s*(?:الوطني\s*)?(?:المختصر|القصير))\s*(?:(?:is|equals?)\s+|[:#=-]\s*)?([A-Z0-9]{4,12})/iu', $incomingText, $shortAddressMatch)) {
             $extractedShortAddress = strtoupper($shortAddressMatch[1]);
         }
 
@@ -566,7 +566,7 @@ class OrderCheckoutService
         // matched that first occurrence and swallowed the customer's name,
         // phone, and the later actual address into one geocoding query.
         $extractedAddress = null;
-        $addressCuePattern = '/\b(?:my\s+address\s+is|delivery\s+address(?:\s+is)?|address\s+is|address|العنوان|عنواني|live\s+in|located\s+at)\b\s*[:\-]?\s*|\b(?:حي|شارع|مدينة|محافظة|الرياض|جدة|مكة|الدمام|القاهرة|الإسكندرية)\b\s*/iu';
+        $addressCuePattern = '/(?<!short\s)(?<!national\s)\b(?:my\s+address\s+is|delivery\s+address(?:\s+is)?|address\s+is|address|العنوان|عنواني|live\s+in|located\s+at)\b\s*[:\-]?\s*|\b(?:حي|شارع|مدينة|محافظة|الرياض|جدة|مكة|الدمام|القاهرة|الإسكندرية)\b\s*/iu';
         if (preg_match_all($addressCuePattern, $incomingText, $addressMatches, PREG_OFFSET_CAPTURE)) {
             // Use the last address label so repeated phrases don't cause the
             // earlier conversational filler to be stored as the address.

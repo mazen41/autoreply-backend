@@ -1802,11 +1802,10 @@ class ProcessAutoReply implements ShouldQueue
             ? []
             : $checkoutService->extractAndMergeState($conversation, $message->content, $referencedProduct, $addressWasRequested);
         if (!empty($updatedCheckoutState)) {
-            $hasArabicText = (bool) preg_match('/[\x{0600}-\x{06FF}]/u', (string) $message->content);
-            $hasLatinText = (bool) preg_match('/[A-Za-z]/', (string) $message->content);
-            $updatedCheckoutState['checkout_language'] = $hasArabicText
-                ? 'arabic'
-                : ($hasLatinText ? 'english' : ($updatedCheckoutState['checkout_language'] ?? $detectedLanguage));
+            $hasLanguageSignal = (bool) preg_match('/[\p{L}]/u', (string) $message->content);
+            $updatedCheckoutState['checkout_language'] = $hasLanguageSignal
+                ? $this->detectLanguage((string) $message->content)
+                : ($updatedCheckoutState['checkout_language'] ?? $detectedLanguage);
             $attachmentCoordinates = data_get($message->metadata, 'attachment.coordinates');
             if (is_array($attachmentCoordinates)
                 && is_numeric($attachmentCoordinates['lat'] ?? null)
@@ -3035,20 +3034,15 @@ class ProcessAutoReply implements ShouldQueue
             $aiFailureKey = 'ai_reply_failures:conversation:' . $conversation->id;
             $aiFailureCode = (string) ($aiResult['failure_code'] ?? data_get($aiResult, 'validation.reasons.0', 'ai_failure'));
             try {
-                if ($aiFailureCode === 'provider_exception') {
-                    \Illuminate\Support\Facades\Cache::forget($aiFailureKey);
-                    $consecutiveAiFailures = 0;
-                } else {
-                    \Illuminate\Support\Facades\Cache::add($aiFailureKey, 0, now()->addMinutes(15));
-                    $consecutiveAiFailures = (int) \Illuminate\Support\Facades\Cache::increment($aiFailureKey);
-                    \Illuminate\Support\Facades\Cache::put($aiFailureKey, $consecutiveAiFailures, now()->addMinutes(15));
-                }
+                \Illuminate\Support\Facades\Cache::add($aiFailureKey, 0, now()->addMinutes(15));
+                $consecutiveAiFailures = (int) \Illuminate\Support\Facades\Cache::increment($aiFailureKey);
+                \Illuminate\Support\Facades\Cache::put($aiFailureKey, $consecutiveAiFailures, now()->addMinutes(15));
             } catch (\Throwable $cacheException) {
                 // Cache is only a guardrail; if unavailable, prefer the safe
                 // non-escalating first-failure behavior.
                 $consecutiveAiFailures = 1;
             }
-            $shouldEscalateAiFailure = $aiFailureCode !== 'provider_exception' && $consecutiveAiFailures >= 3;
+            $shouldEscalateAiFailure = $consecutiveAiFailures >= 3;
 
             Log::error('ProcessAutoReply: AI call failed', [
                 'conversation_id' => $conversation->id,
@@ -3174,6 +3168,23 @@ class ProcessAutoReply implements ShouldQueue
             $fallbackMessage = $productBrowseFallback
                 ?? $failureExplanation;
             
+            // Queue retries must not deliver the same fallback twice for one
+            // inbound message. Keep only the internal message ID in metadata.
+            $existingFallback = Message::query()
+                ->where('conversation_id', $message->conversation_id)
+                ->where('direction', 'outbound')
+                ->where('source', 'fallback')
+                ->where('metadata->inbound_message_id', $message->id)
+                ->first();
+            if ($existingFallback) {
+                // If a worker died after persisting the reply but before
+                // delivering it, resume that same queued row on retry.
+                if (in_array($existingFallback->send_status, ['queued', 'pending'], true)) {
+                    $this->sendReply($channel, $conversation, $existingFallback);
+                }
+                return;
+            }
+
             $replyMessage = Message::create([
                 'conversation_id' => $message->conversation_id,
                 'content' => $fallbackMessage,
@@ -3181,6 +3192,7 @@ class ProcessAutoReply implements ShouldQueue
                 'status' => 'auto',
                 'is_ai' => (bool) $productBrowseFallback,
                 'source' => $productBrowseFallback ? 'salla_product_browse' : 'fallback',
+                'metadata' => $productBrowseFallback ? null : ['inbound_message_id' => $message->id, 'failure_code' => $aiFailureCode],
                 'send_status' => 'pending',
             ]);
 
@@ -5350,13 +5362,11 @@ $aiResponse = $intro
      */
     private function detectLanguage(string $text): string
     {
-        // Arabic character detection
-        if (preg_match('/[\x{0600}-\x{06FF}]/u', $text)) {
-            return 'arabic';
-        }
-        
-        // Default to English
-        return 'english';
+        preg_match_all('/[\x{0600}-\x{06FF}]/u', $text, $arabicMatches);
+        preg_match_all('/[A-Za-z]/', $text, $latinMatches);
+        return count($arabicMatches[0] ?? []) > count($latinMatches[0] ?? [])
+            ? 'arabic'
+            : 'english';
     }
 
     private function sendInstagramReply(Channel $channel, string $recipientId, string $message, array $images = [], ?Message $messageRecord = null): bool

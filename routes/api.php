@@ -39,6 +39,7 @@ use App\Http\Controllers\Api\ProactiveController;
 use App\Http\Controllers\Api\ToolsController;
 use App\Http\Controllers\Api\SallaWebhookController;
 use App\Http\Controllers\Api\PusherAuthController;
+use Illuminate\Support\Facades\DB;
 use App\Http\Controllers\Api\MyFatoorahController;
 use App\Http\Controllers\Api\MyFatoorahWebhookController;
 use App\Http\Controllers\WebhookController as MetaWebhookController;
@@ -79,6 +80,16 @@ Route::middleware('auth:sanctum')->prefix('pusher')->group(function () {
 // Broadcasting authentication (for Laravel Echo)
 Route::middleware('auth:sanctum')->prefix('broadcasting')->group(function () {
     Route::post('/auth', [PusherAuthController::class, 'authenticate']);
+});
+
+// Lightweight uptime probe; never exposes environment or exception details.
+Route::get('/health', function () {
+    try {
+        DB::select('select 1');
+        return response()->json(['status' => 'ok', 'database' => 'ok']);
+    } catch (\Throwable $exception) {
+        return response()->json(['status' => 'unavailable', 'database' => 'unavailable'], 503);
+    }
 });
 
 // ── Meta Webhook – public, Meta calls these directly ─────────────────────────

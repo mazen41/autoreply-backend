@@ -238,6 +238,7 @@ class ChannelController extends Controller
                             && in_array(($channel->metadata['sync_status'] ?? ''), ['queued', 'syncing'], true)
                                 ? 'syncing'
                                 : $channel->status),
+                'connection_status'   => $channel->status,
                 'status_message'       => in_array($channel->type, ['shopify', 'woocommerce', 'salla'], true)
                         ? ($channel->metadata['sync_error']
                         ?? (in_array(($channel->metadata['webhook_status'] ?? ''), ['error', 'partial'], true)

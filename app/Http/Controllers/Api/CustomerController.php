@@ -33,7 +33,9 @@ class CustomerController extends Controller
     {
         $business = $this->getResolvedBusinessProfile($request, 'read');
 
-        $query = Customer::query()->where('business_profile_id', $business->id)->whereNull('merged_into_customer_id');
+        $baseQuery = Customer::query()->where('business_profile_id', $business->id)->whereNull('merged_into_customer_id');
+        $workspaceTotal = (clone $baseQuery)->count();
+        $query = clone $baseQuery;
 
         // Search filter
         if ($request->has('search') && !empty($request->search)) {
@@ -74,7 +76,9 @@ class CustomerController extends Controller
             $customer->makeHidden('identities');
         });
 
-        return response()->json($customers);
+        $payload = $customers->toArray();
+        $payload['workspace_total'] = $workspaceTotal;
+        return response()->json($payload);
     }
 
     /**

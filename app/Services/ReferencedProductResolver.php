@@ -56,7 +56,10 @@ class ReferencedProductResolver
         $pendingConfirmationMessage = Message::query()
             ->where('conversation_id', $conversation->id)
             ->where('direction', 'outbound')
-            ->where('is_ai', true)
+            ->where(function ($query): void {
+                $query->where('is_ai', true)
+                    ->orWhere('source', 'salla_product_no_exact_match');
+            })
             ->where('id', '<', $message->id)
             ->whereNotNull('metadata')
             ->orderByDesc('id')
@@ -92,6 +95,7 @@ class ReferencedProductResolver
         // a specific message, that still resolves correctly below since this
         // block only fires when the content is nothing but a bare number.
         $pendingChoices = data_get($pendingConfirmationMessage?->metadata, 'pending_product_choices');
+        $pendingChoiceIntent = data_get($pendingConfirmationMessage?->metadata, 'pending_product_choice_intent', 'place_order');
         if (is_array($pendingChoices) && $pendingChoices !== [] && ($digit = $this->extractBareDigit($content)) !== null) {
             $index = $digit - 1;
             if (isset($pendingChoices[$index]) && is_array($pendingChoices[$index])) {
@@ -99,6 +103,7 @@ class ReferencedProductResolver
                 $base['match_method'] = 'choice_number';
                 $base['product'] = $pendingChoices[$index];
                 $base['is_pointer'] = true;
+                $base['choice_intent'] = $pendingChoiceIntent === 'question' ? 'question' : 'place_order';
                 return $base;
             }
 
@@ -263,7 +268,7 @@ if ($referenceId !== null && $referenceId !== '') {
         // same as confirming a pointer reference. The reply text itself ("1") has
         // no ordering words of its own, so this can't fall through to hasOrderingLanguage().
         if (($resolution['match_method'] ?? null) === 'choice_number' && ($resolution['resolution'] ?? null) === 'resolved') {
-            return 'place_order';
+            return ($resolution['choice_intent'] ?? 'place_order') === 'question' ? 'question' : 'place_order';
         }
 
         $hasDirectReference = in_array($resolution['match_method'] ?? 'none', [
@@ -466,6 +471,20 @@ if ($referenceId !== null && $referenceId !== '') {
             $matches = $matches->filter(fn (Product $product) => abs((float) $product->price - $price) < 0.005)->values();
         }
 
+        // If the customer names a size as well as a duplicated product name,
+        // use the store-synced option values to identify which exact catalog
+        // item supports that size (e.g. XL / 44). Do not ask them to choose
+        // between identical names when the variant itself disambiguates it.
+        $requestedSizes = $this->requestedSizeTokens($text);
+        if ($requestedSizes !== [] && $matches->count() > 1) {
+            $sizeMatches = $matches->filter(fn (Product $product): bool =>
+                $this->productHasRequestedSize($product, $requestedSizes)
+            )->values();
+            if ($sizeMatches->isNotEmpty()) {
+                $matches = $sizeMatches;
+            }
+        }
+
         if ($matches->isEmpty()) {
             return null;
         }
@@ -521,6 +540,55 @@ if ($referenceId !== null && $referenceId !== '') {
         $text = strtr($text, ['أ' => 'ا', 'إ' => 'ا', 'آ' => 'ا', 'ى' => 'ي']);
         $text = preg_replace('/[^\p{L}\p{N}]+/u', ' ', $text) ?? $text;
         return trim(preg_replace('/\s+/u', ' ', $text) ?? $text);
+    }
+
+    /** @return string[] */
+    private function requestedSizeTokens(string $text): array
+    {
+        $normalized = $this->normalizeCatalogText($text);
+        $tokens = [];
+        if (preg_match('/\b(?:size|مقاس|المقاس)\s*[:=-]?\s*(xxxl|xxl|xl|xs|xxs|[sml]|[3-4][0-9])\b/iu', $text, $match)) {
+            $tokens[] = $this->normalizeCatalogText((string) $match[1]);
+        }
+        if (preg_match('/\b(3[6-9]|4[0-4])\b/u', $normalized, $match)) {
+            $tokens[] = $match[1];
+        }
+        return array_values(array_unique($tokens));
+    }
+
+    private function productHasRequestedSize(Product $product, array $requestedSizes): bool
+    {
+        $options = (array) data_get($product->metadata, 'options', []);
+        foreach ($options as $option) {
+            if (!is_array($option)) continue;
+            $rawOptionName = data_get($option, 'name', '');
+            if (is_array($rawOptionName)) $rawOptionName = $rawOptionName['en'] ?? $rawOptionName['ar'] ?? '';
+            $optionName = $this->normalizeCatalogText((string) $rawOptionName);
+            $values = (array) data_get($option, 'values', []);
+            foreach ($values as $value) {
+                $label = is_array($value) ? data_get($value, 'name', '') : $value;
+                if (is_array($label)) $label = $label['en'] ?? $label['ar'] ?? '';
+                $label = (string) $label;
+                $normalized = $this->normalizeCatalogText($label);
+                if ($normalized === '') continue;
+                $isSizeOption = str_contains($optionName, 'size')
+                    || str_contains($optionName, 'مقاس')
+                    || preg_match('/\b(?:xxxl|xxl|xl|xs|xxs|[sml]|[3-4][0-9])\b/iu', $normalized);
+                if (!$isSizeOption) continue;
+                foreach ($requestedSizes as $size) {
+                    if (preg_match('/(?<![\p{L}\p{N}])' . preg_quote((string) $size, '/') . '(?![\p{L}\p{N}])/iu', $normalized)) {
+                        return true;
+                    }
+                    // XL/44 and L/42 are common paired labels. A match on
+                    // either component is enough once the value is a size.
+                    if (in_array($size, ['xs', 's', 'm', 'l', 'xl', 'xxl', 'xxxl'], true)
+                        && preg_match('/\b(?:36|37|38|39|40|41|42|43|44)\s+' . preg_quote($size, '/') . '\b/iu', $normalized)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private function explicitPrice(string $text): ?float

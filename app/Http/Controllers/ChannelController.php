@@ -217,6 +217,22 @@ class ChannelController extends Controller
                 : (!$routingAvailable
                     ? ($activeBots->count() > 1 ? 'multiple_active_agents_without_primary' : 'no_active_agent')
                     : null);
+            $recentOutboundFailures = \App\Models\Message::query()
+                ->where('channel_id', $channel->id)
+                ->where('direction', 'outbound')
+                ->whereIn('send_status', ['failed', 'blocked'])
+                ->where('created_at', '>=', now()->subMinutes(15))
+                ->count();
+            $channelDisplayStatus = $recentOutboundFailures > 0 && $channel->status === 'connected'
+                ? 'warning'
+                : (in_array($channel->type, ['shopify', 'woocommerce', 'salla'], true)
+                    && (in_array(($channel->metadata['sync_status'] ?? ''), ['error', 'failed'], true)
+                        || in_array(($channel->metadata['webhook_status'] ?? ''), ['error', 'partial'], true))
+                        ? 'error'
+                        : (in_array($channel->type, ['shopify', 'woocommerce', 'salla'], true)
+                            && in_array(($channel->metadata['sync_status'] ?? ''), ['queued', 'syncing'], true)
+                                ? 'syncing'
+                                : $channel->status));
 
             return [
                 'id'                   => $channel->id,
@@ -230,23 +246,21 @@ class ChannelController extends Controller
                 'comment_webhook_error_code' => in_array($channel->type, ['facebook', 'instagram'], true)
                     ? ($channel->metadata['comment_webhook_error_code'] ?? null)
                     : null,
-                'status'               => in_array($channel->type, ['shopify', 'woocommerce', 'salla'], true)
-                    && (in_array(($channel->metadata['sync_status'] ?? ''), ['error', 'failed'], true)
-                        || in_array(($channel->metadata['webhook_status'] ?? ''), ['error', 'partial'], true))
-                        ? 'error'
-                        : (in_array($channel->type, ['shopify', 'woocommerce', 'salla'], true)
-                            && in_array(($channel->metadata['sync_status'] ?? ''), ['queued', 'syncing'], true)
-                                ? 'syncing'
-                                : $channel->status),
+                'status'               => $channelDisplayStatus,
+                'recent_outbound_failures' => $recentOutboundFailures,
+                'last_error_at'        => $channel->last_error_at,
+                'last_error_code'      => $channel->last_error_code,
                 'connection_status'   => $channel->status,
-                'status_message'       => in_array($channel->type, ['shopify', 'woocommerce', 'salla'], true)
+                'status_message'       => $recentOutboundFailures > 0
+                        ? $recentOutboundFailures . ' outbound message(s) failed in the last 15 minutes.'
+                        : (in_array($channel->type, ['shopify', 'woocommerce', 'salla'], true)
                         ? ($channel->metadata['sync_error']
                         ?? (in_array(($channel->metadata['webhook_status'] ?? ''), ['error', 'partial'], true)
                             ? (($channel->metadata['webhook_failure_message'] ?? null)
                                 ? 'Store webhooks are incomplete: ' . $channel->metadata['webhook_failure_message']
                                 : 'Store webhooks could not all be registered; automatic updates may be delayed.')
                             : null))
-                        : null,
+                        : null),
                 'connected_at'         => $channel->connected_at,
                 'ai_enabled'           => $effectiveAiEnabled,
                 'effective_ai_enabled' => $effectiveAiEnabled,

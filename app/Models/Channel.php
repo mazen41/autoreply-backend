@@ -33,6 +33,10 @@ class Channel extends Model
         'metadata',
         'ai_enabled',
         'auto_order_confirmation_enabled',
+        'last_event_at',
+        'last_sync_at',
+        'last_error_at',
+        'last_error_code',
     ];
 
     protected $casts = [
@@ -40,6 +44,9 @@ class Channel extends Model
         'token_expires_at' => 'datetime',
         'metadata' => 'array',
         'auto_order_confirmation_enabled' => 'boolean',
+        'last_event_at' => 'datetime',
+        'last_sync_at' => 'datetime',
+        'last_error_at' => 'datetime',
     ];
 
     public function setAccessTokenAttribute($value)

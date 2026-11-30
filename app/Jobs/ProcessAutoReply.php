@@ -3022,9 +3022,9 @@ class ProcessAutoReply implements ShouldQueue
                 if (preg_match('/\b(?:size\s*)?(xs|s|m|l|xl|xxl|xxxl|\d{2})\b|مقاس\s*(xs|s|m|l|xl|xxl|xxxl|\d{2})/iu', (string) $message->content, $sizeMatch)) {
                     $requestedSize = strtoupper((string) ($sizeMatch[1] ?: $sizeMatch[2]));
                     $sizeAliases = [
-                        'XS' => ['XS', 'extra small'], 'S' => ['S', 'small'],
-                        'M' => ['M', 'medium'], 'L' => ['L', 'large'],
-                        'XL' => ['XL', 'extra large'], 'XXL' => ['XXL', '2XL', 'double extra large'],
+                        'XS' => ['XS', '36', 'extra small'], 'S' => ['S', '38', 'small'],
+                        'M' => ['M', '40', 'medium'], 'L' => ['L', '42', 'large'],
+                        'XL' => ['XL', '44', 'extra large'], 'XXL' => ['XXL', '2XL', '46', 'double extra large'],
                         'XXXL' => ['XXXL', '3XL', 'triple extra large'],
                     ];
                     $requestedAttributes[] = $sizeAliases[$requestedSize] ?? [$requestedSize];
@@ -3035,8 +3035,16 @@ class ProcessAutoReply implements ShouldQueue
                 // customer asks about an attribute, using each exact Salla ID.
                 if ($requestedAttributes !== []) {
                     $catalogService = new SallaService();
+                    $requestedSizeAttribute = (bool) array_filter($requestedAttributes, static fn ($aliases) =>
+                        in_array('XL', $aliases, true) || in_array('44', $aliases, true)
+                        || in_array('L', $aliases, true) || in_array('42', $aliases, true)
+                        || in_array('M', $aliases, true) || in_array('40', $aliases, true)
+                        || in_array('S', $aliases, true) || in_array('38', $aliases, true)
+                        || in_array('XS', $aliases, true) || in_array('36', $aliases, true)
+                    );
                     foreach ($matchingProducts as &$candidate) {
-                        if (!is_array($candidate) || empty($candidate['id']) || !empty($candidate['options'])) continue;
+                        if (!is_array($candidate) || empty($candidate['id'])
+                            || (!empty($candidate['options']) && !$requestedSizeAttribute)) continue;
                         try {
                             $details = $catalogService->getProductDetailsForChannel($sallaChannel, (string) $candidate['id']);
                             if ($details !== []) $candidate = array_replace($candidate, $details);
@@ -3084,10 +3092,13 @@ class ProcessAutoReply implements ShouldQueue
 
                 if ($matchingProducts === [] || !$attributeMatch) {
                     $availableLines = [];
+                    $availableCandidates = [];
                     foreach (array_slice($productsContext, 0, 5) as $product) {
                         if (!is_array($product)) continue;
                         $productName = trim((string) ($product['name'] ?? ''));
                         if ($productName === '') continue;
+                        $externalId = (string) ($product['commerce_external_id'] ?? $product['id'] ?? '');
+                        if ($externalId === '') continue;
                         $productPrice = $product['price'] ?? null;
                         $optionText = collect((array) ($product['options'] ?? []))
                             ->map(function ($option): string {
@@ -3099,13 +3110,37 @@ class ProcessAutoReply implements ShouldQueue
                         $availableLines[] = ($productPrice !== null
                             ? $productName . ' — ' . $productPrice . ' ' . ($product['currency'] ?? 'SAR')
                             : $productName) . ($optionText !== '' ? ' (' . $optionText . ')' : '');
+                        $availableCandidates[] = [
+                            'id' => $externalId,
+                            'salla_product_id' => $externalId,
+                            'commerce_external_id' => $externalId,
+                            'commerce_channel_id' => (int) ($product['commerce_channel_id'] ?? $sallaChannel->id),
+                            'provider' => 'salla',
+                            'name' => $productName,
+                            'price' => is_numeric($productPrice) ? (float) $productPrice : null,
+                            'currency' => $product['currency'] ?? 'SAR',
+                            'sku' => $product['sku'] ?? null,
+                            'available' => (bool) ($product['available'] ?? true),
+                            'stock_quantity' => (int) ($product['stock'] ?? $product['stock_quantity'] ?? 0),
+                            'image' => $product['image_url'] ?? null,
+                        ];
                     }
                     $reply = $detectedLanguage === 'arabic'
-                        ? 'ما لقيت منتجًا أو خيارًا مطابقًا لطلبك في كتالوج المتجر. المنتجات المتاحة حاليًا:'
-                            . ($availableLines !== [] ? "\n" . implode("\n", $availableLines) : '')
-                        : 'I could not find an exact product or option match in this store catalog. Here are products currently listed:'
-                            . ($availableLines !== [] ? "\n" . implode("\n", $availableLines) : '');
-                    $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_product_no_exact_match');
+                        ? 'ما لقيتش المقاس المطلوب ضمن المنتجات المطابقة. اختار منتجًا من القائمة بالرقم، أو ابعت اسم المنتج والمقاس مرة تانية:'
+                            . ($availableLines !== [] ? "\n" . implode("\n", array_map(static fn ($i, $line) => ($i + 1) . '. ' . $line, array_keys($availableLines), $availableLines)) : '')
+                        : 'I could not find that option in the matching products. Choose a product from this list by number, or send the product name and size again:'
+                            . ($availableLines !== [] ? "\n" . implode("\n", array_map(static fn ($i, $line) => ($i + 1) . '. ' . $line, array_keys($availableLines), $availableLines)) : '');
+                    $this->sendSallaDeterministicReply(
+                        $channel,
+                        $conversation,
+                        $reply,
+                        $detectedLanguage,
+                        'salla_product_no_exact_match',
+                        [
+                            'pending_product_choices' => $availableCandidates,
+                            'pending_product_choice_intent' => 'question',
+                        ]
+                    );
                     return;
                 }
             }
@@ -3906,7 +3941,35 @@ if (!$isProductBrowseMessage && $commerceChannel && !$summaryConfirmTurn) {
             $isOrderSummaryMessage = true;
         }
         if ($isOrderSummaryMessage) {
-            $aiResponse = $this->buildOrderConfirmationSummary($checkoutState, $commerceChannel);
+            $summaryName = trim((string) ($checkoutState['product_name'] ?? ''));
+            $summaryPrice = $checkoutState['salla_variant_price'] ?? $checkoutState['product_price'] ?? null;
+            $summaryProductId = $checkoutState['commerce_external_id'] ?? $checkoutState['salla_product_id'] ?? null;
+            if (empty($summaryProductId)
+                || $summaryName === ''
+                || in_array(mb_strtolower($summaryName), ['unknown', 'selected product', 'product'], true)
+                || !is_numeric($summaryPrice)) {
+                $isOrderSummaryMessage = false;
+                $updatedCheckoutState['confirmation_state'] = 'selecting_product';
+                unset(
+                    $updatedCheckoutState['confirmation_summary_message_id'],
+                    $updatedCheckoutState['confirmation_summary_fingerprint'],
+                    $updatedCheckoutState['confirmation_summary_sent_at']
+                );
+                $checkoutState = $updatedCheckoutState;
+                $conversation->update(['checkout_state' => $updatedCheckoutState]);
+                $aiResponse = $detectedLanguage === 'arabic'
+                    ? 'قبل ما أجهز ملخص الطلب، محتاج أعرف المنتج المقصود. ابعت اسمه أو صورته أو رابطه.'
+                    : 'Before I prepare the order summary, I need to identify the product. Please send its name, photo, or link.';
+                Log::warning('ProcessAutoReply: blocked summary with unresolved product data', [
+                    'conversation_id' => $conversation->id,
+                    'product_id_present' => !empty($summaryProductId),
+                    'product_name_present' => $summaryName !== ''
+                        && !in_array(mb_strtolower($summaryName), ['unknown', 'selected product', 'product'], true),
+                    'price_present' => is_numeric($summaryPrice),
+                ]);
+            } else {
+                $aiResponse = $this->buildOrderConfirmationSummary($checkoutState, $commerceChannel);
+            }
         }
 
         // Ask for the product option first when the customer wants to order, so the option is
@@ -4852,10 +4915,8 @@ $aiResponse = $intro
             $replyMessage->update(['content' => $aiResponse]);
         }
 
-        // Only clear checkout state on a fresh greeting when there is no in-progress order.
-        if ($updatedCheckoutState && $intent === 'greeting' && empty($updatedCheckoutState['order_id']) && empty($updatedCheckoutState['product_name'])) {
-            $conversation->update(['checkout_state' => null]);
-        }
+        // A greeting is an independent turn and must never clear a pending
+        // checkout. Clear only on explicit cancellation, success, or expiry.
         // ── END CHECKOUT STATE PERSISTENCE ─────────────────────────────────
 
 
@@ -5484,6 +5545,7 @@ $aiResponse = $intro
 
             if ($success) {
                 $replyMessage->update(['status' => 'sent', 'send_status' => 'sent', 'delivery_status' => 'sent', 'error_details' => null]);
+                $channel->update(['last_error_at' => null, 'last_error_code' => null]);
                 Log::info('ProcessAutoReply: reply sent successfully', [
                     'platform' => $channel->type,
                     'message_id' => $replyMessage->id,
@@ -5500,6 +5562,7 @@ $aiResponse = $intro
                     'platform' => $channel->type,
                     'message_id' => $replyMessage->id,
                 ]);
+                $this->recordOutboundFailure($channel, $conversation, $replyMessage);
             }
 
             return $success;
@@ -5517,8 +5580,38 @@ $aiResponse = $intro
                 'exception_type' => get_class($e),
                 'platform' => $channel->type,
             ]);
+            $this->recordOutboundFailure($channel, $conversation, $replyMessage, class_basename($e));
             return false;
         }
+    }
+
+    private function recordOutboundFailure(
+        Channel $channel,
+        Conversation $conversation,
+        Message $replyMessage,
+        ?string $errorCode = null
+    ): void {
+        $channel->update([
+            'last_error_at' => now(),
+            'last_error_code' => substr($errorCode ? 'provider_exception:' . $errorCode : 'provider_rejected', 0, 100),
+        ]);
+        $conversation->update([
+            'requires_human' => true,
+            'status' => 'pending_human',
+            'escalated_at' => $conversation->escalated_at ?: now(),
+            'escalation_reason' => 'outbound_delivery_failed',
+        ]);
+        app(\App\Services\HandoffTaskService::class)->openForConversation(
+            $conversation,
+            'outbound_delivery_failed',
+            'high'
+        );
+        Log::warning('ProcessAutoReply: outbound delivery failure handed off', [
+            'channel_id' => $channel->id,
+            'conversation_id' => $conversation->id,
+            'message_id' => $replyMessage->id,
+            'error_code' => $errorCode ? 'provider_exception:' . $errorCode : 'provider_rejected',
+        ]);
     }
 
     private function sendFacebookReply(Channel $channel, string $recipientId, string $message, array $images = [], ?Message $messageRecord = null): bool
@@ -6228,13 +6321,15 @@ $aiResponse = $intro
         Conversation $conversation,
         string $reply,
         string $detectedLanguage,
-        string $source
+        string $source,
+        array $metadata = []
     ): bool {
         $replyMessage = Message::create([
             'conversation_id' => $conversation->id,
             'content' => $reply,
             'direction' => 'outbound', 'status' => 'auto', 'is_ai' => false,
             'source' => $source, 'send_status' => 'pending',
+            'metadata' => $metadata !== [] ? $metadata : null,
             'intent' => str_contains($source, 'status') ? 'order_status' : 'place_order',
             'detected_language' => $detectedLanguage,
         ]);
@@ -6941,6 +7036,7 @@ $aiResponse = $intro
             'product_name', 'product_price', 'product_currency', 'commerce_variant_id', 'quantity',
             'commerce_variant_title', 'salla_options', 'salla_option_titles', 'salla_line_items',
             'full_name', 'customer_name', 'phone', 'customer_phone', 'address', 'customer_address',
+            'delivery_city', 'city', 'district', 'delivery_district',
         ];
 
         $summary = array_intersect_key($state, array_flip($summaryFields));
@@ -7019,6 +7115,8 @@ $aiResponse = $intro
                 . "المتجر: {$storeName}\n"
                 . 'الاسم: ' . trim((string) ($checkoutState['full_name'] ?? '')) . "\n"
                 . 'رقم الجوال: ' . (\App\Services\OrderCheckoutService::isValidPhone($phone) ? trim((string) $phone) : 'غير متوفر') . "\n"
+                . (!empty($checkoutState['delivery_city'] ?? $checkoutState['city']) ? 'المدينة: ' . trim((string) ($checkoutState['delivery_city'] ?? $checkoutState['city'])) . "\n" : '')
+                . (!empty($checkoutState['district'] ?? $checkoutState['delivery_district']) ? 'الحي: ' . trim((string) ($checkoutState['district'] ?? $checkoutState['delivery_district'])) . "\n" : '')
                 . 'عنوان التوصيل: ' . trim((string) ($checkoutState['address'] ?? $checkoutState['customer_address'] ?? '')) . "\n"
                 . (!empty($checkoutState['building_number']) ? 'رقم المبنى: ' . trim((string) $checkoutState['building_number']) . "\n" : '')
                 . (!empty($checkoutState['additional_number']) ? 'الرقم الإضافي: ' . trim((string) $checkoutState['additional_number']) . "\n" : '')
@@ -7038,6 +7136,8 @@ $aiResponse = $intro
             . "Store: {$storeName}\n"
             . 'Name: ' . trim((string) ($checkoutState['full_name'] ?? '')) . "\n"
             . 'Phone: ' . (\App\Services\OrderCheckoutService::isValidPhone($phone) ? trim((string) $phone) : 'not provided yet') . "\n"
+            . (!empty($checkoutState['delivery_city'] ?? $checkoutState['city']) ? 'City: ' . trim((string) ($checkoutState['delivery_city'] ?? $checkoutState['city'])) . "\n" : '')
+            . (!empty($checkoutState['district'] ?? $checkoutState['delivery_district']) ? 'District: ' . trim((string) ($checkoutState['district'] ?? $checkoutState['delivery_district'])) . "\n" : '')
             . 'Delivery address: ' . trim((string) ($checkoutState['address'] ?? $checkoutState['customer_address'] ?? '')) . "\n"
             . (!empty($checkoutState['building_number']) ? 'Building number: ' . trim((string) $checkoutState['building_number']) . "\n" : '')
             . (!empty($checkoutState['additional_number']) ? 'Additional number: ' . trim((string) $checkoutState['additional_number']) . "\n" : '')

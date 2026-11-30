@@ -328,7 +328,12 @@ class OrderCheckoutService
         // selection, even if it is the same product as a previous checkout.
         // Otherwise a prior size/color can silently leak into the next order.
         $startsNewReferencedOrder = $referencedProduct
-            && \App\Services\ShopifyOrderIntent::wantsToOrder($incomingText);
+            && \App\Services\ShopifyOrderIntent::wantsToOrder($incomingText)
+            // "Confirm order" refers to the already persisted summary, even
+            // though it contains an order verb. Never reset that summary into
+            // a brand-new checkout while handling the confirmation turn.
+            && !self::isExplicitOrderConfirmation($incomingText)
+            && ($existingState['confirmation_state'] ?? null) !== 'confirmation_pending';
         if ($startsNewReferencedOrder) {
             foreach ([
                 'salla_options', 'salla_option_titles', 'commerce_variant_id',

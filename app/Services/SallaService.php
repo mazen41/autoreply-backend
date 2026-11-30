@@ -5,6 +5,7 @@ namespace App\Services;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Cache;
 use App\Models\Channel;
 use App\Helpers\SallaPhoneHelper;
 use App\Exceptions\SallaOrderValidationException;
@@ -1407,7 +1408,7 @@ class SallaService
             $products = [[
                 'identifier_type' => 'id',
                 'identifier' => $productId,
-                'quantity' => 1,
+                'quantity' => max(1, min(100, (int) ($checkoutState['quantity'] ?? 1))),
             ]];
             $selectedOptions = $checkoutState['salla_options'] ?? [];
             if (is_array($selectedOptions) && $selectedOptions !== []) {
@@ -1765,10 +1766,20 @@ class SallaService
         return is_array($zones) ? (array_is_list($zones) ? $zones : [$zones]) : [];
     }
 
+    /** Fetch and normalize one exact Salla product for checkout display. */
+    public function getProductDetailsForChannel(Channel $channel, string $productId): array
+    {
+        $product = $this->getRawProductForChannel($channel, $productId);
+        $raw = $product['data'] ?? null;
+        if (!is_array($raw)) return [];
+
+        return $this->formatProductsListForAI(['data' => [$raw]], 1)['items'][0] ?? [];
+    }
+
     /** Return normalized variant/required options for one product in this Salla store. */
     public function getProductOptionsForChannel(Channel $channel, string $productId): array
     {
-        $product = $this->apiCallForChannel($channel, 'GET', '/products/' . rawurlencode($productId));
+        $product = $this->getRawProductForChannel($channel, $productId);
         $options = $product['data']['options'] ?? [];
         if (!is_array($options)) {
             return [];
@@ -1799,6 +1810,16 @@ class SallaService
             ->filter(fn ($option) => $option['id'] !== '' && $option['values'] !== [])
             ->values()
             ->all();
+    }
+
+    /** Cache the channel-scoped product detail response briefly across checkout turns. */
+    private function getRawProductForChannel(Channel $channel, string $productId): array
+    {
+        $cacheKey = 'salla_product_details_channel_' . $channel->id . '_' . hash('sha256', $productId);
+
+        return Cache::remember($cacheKey, now()->addMinutes(5), function () use ($channel, $productId): array {
+            return $this->apiCallForChannel($channel, 'GET', '/products/' . rawurlencode($productId));
+        });
     }
 
     /**

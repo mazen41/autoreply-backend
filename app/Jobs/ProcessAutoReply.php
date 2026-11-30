@@ -2035,16 +2035,37 @@ class ProcessAutoReply implements ShouldQueue
             && $shouldInspectSallaOptions
             && !empty($updatedCheckoutState['salla_product_id'])) {
             try {
-                $sallaProductOptions = (new SallaService())->getProductOptionsForChannel(
-                    $commerceChannel,
-                    (string) $updatedCheckoutState['salla_product_id']
-                );
-                // A new order request starts with no carried-over size or colour. An
-                // option chosen in an earlier, abandoned checkout must never silently
-                // reappear (the customer is asked again). A pending summary keeps its selections.
                 $startsNewSallaOrder = \App\Services\ShopifyOrderIntent::wantsToOrder((string) $message->content)
                     && ($updatedCheckoutState['confirmation_state'] ?? null) !== 'confirmation_pending'
                     && ($updatedCheckoutState['confirmation_state'] ?? null) !== 'selecting_salla_option';
+                $sallaService = new SallaService();
+                $productId = (string) $updatedCheckoutState['salla_product_id'];
+                $productDetails = $sallaService->getProductDetailsForChannel($commerceChannel, $productId);
+                if ($productDetails !== []) {
+                    $currentProductName = mb_strtolower(trim((string) ($updatedCheckoutState['product_name'] ?? '')));
+                    if ($currentProductName === '' || in_array($currentProductName, ['unknown', 'selected product', 'product'], true)) {
+                        $updatedCheckoutState['product_name'] = $productDetails['name'] ?? null;
+                    }
+                    if (($startsNewSallaOrder || empty($updatedCheckoutState['salla_options']))
+                        && isset($productDetails['price']) && is_numeric($productDetails['price'])) {
+                        $updatedCheckoutState['product_price'] = (string) $productDetails['price'];
+                    }
+                    if (empty($updatedCheckoutState['product_currency'])) {
+                        $updatedCheckoutState['product_currency'] = $productDetails['currency'] ?? 'SAR';
+                    }
+                    $conversation->update(['checkout_state' => $updatedCheckoutState]);
+                }
+                $sallaProductOptions = $sallaService->getProductOptionsForChannel(
+                    $commerceChannel,
+                    (string) $updatedCheckoutState['salla_product_id']
+                );
+                if ($startsNewSallaOrder) {
+                    $updatedCheckoutState['quantity'] = max(1, min(100, (int) ($updatedCheckoutState['quantity'] ?? 1)));
+                    unset($updatedCheckoutState['salla_line_items']);
+                }
+                // A new order request starts with no carried-over size or colour. An
+                // option chosen in an earlier, abandoned checkout must never silently
+                // reappear (the customer is asked again). A pending summary keeps its selections.
                 $savedSelections = $startsNewSallaOrder ? [] : (array) ($updatedCheckoutState['salla_options'] ?? []);
                 // Titles are derived from the canonical option-ID map below.
                 // Carrying a legacy numeric title list forward caused each
@@ -2084,12 +2105,20 @@ class ProcessAutoReply implements ShouldQueue
                     if ($selectedIds === [] && !$selectingSallaOption && $startsNewSallaOrder) {
                         $prefillText  = $normaliseSallaReply((string) $message->content);
                         $prefillHits  = [];
+                        $explicitSize = null;
+                        if (preg_match('/(?:\bsize\s*[:=-]?\s*|\bsize\s+|مقاس\s*[:=-]?\s*)(xs|xxs|s|m|l|xl|xxl|xxxl|\d{2})\b/iu', (string) $message->content, $sizeMatch)) {
+                            $explicitSize = $normaliseSallaReply((string) $sizeMatch[1]);
+                        }
                         foreach ($values as $vi => $value) {
                             $normVal = $normaliseSallaReply((string) $value['name']);
                             if ($normVal === '') continue;
                             // Whole-word or token match inside the message.
                             if (preg_match('/(?<![^\s])\Q' . preg_quote($normVal, '/') . '\E(?![^\s])/u', $prefillText)
                                 || $stripSpaces($prefillText) === $stripSpaces($normVal)
+                                || ($explicitSize !== null && preg_match(
+                                    '/(?<![\pL\pN])' . preg_quote($explicitSize, '/') . '(?![\pL\pN])/iu',
+                                    $normVal
+                                ))
                             ) {
                                 $prefillHits[] = (string) $value['id'];
                             }
@@ -2970,6 +2999,32 @@ class ProcessAutoReply implements ShouldQueue
                     $requestedAttributes[] = $sizeAliases[$requestedSize] ?? [$requestedSize];
                 }
 
+                // Product-list pages do not always include variant options.
+                // Hydrate only the category-matched candidates when the
+                // customer asks about an attribute, using each exact Salla ID.
+                if ($requestedAttributes !== []) {
+                    $catalogService = new SallaService();
+                    foreach ($matchingProducts as &$candidate) {
+                        if (!is_array($candidate) || empty($candidate['id']) || !empty($candidate['options'])) continue;
+                        try {
+                            $details = $catalogService->getProductDetailsForChannel($sallaChannel, (string) $candidate['id']);
+                            if ($details !== []) $candidate = array_replace($candidate, $details);
+                        } catch (\Throwable $catalogException) {
+                            Log::warning('ProcessAutoReply: could not load Salla variant labels for product question', [
+                                'conversation_id' => $conversation->id,
+                                'connection_id' => $sallaChannel->id,
+                                'exception_type' => get_class($catalogException),
+                            ]);
+                        }
+                    }
+                    unset($candidate);
+                }
+
+                $requestedPrice = null;
+                if (preg_match('/(?:\b(?:at|for|price(?:d)?(?:\s+at)?)\s*|(?:سعر|بـ)\s*)(\d+(?:[.,]\d{1,2})?)\s*(?:sar|ر\.?س|ريال)?/iu', (string) $message->content, $priceMatch)) {
+                    $requestedPrice = (float) str_replace(',', '.', $priceMatch[1]);
+                }
+
                 $attributeMatch = $requestedAttributes === [] || array_filter($matchingProducts, static function ($product) use ($requestedAttributes): bool {
                     $searchable = mb_strtolower(implode(' ', [
                         (string) ($product['name'] ?? ''), (string) ($product['description'] ?? ''),
@@ -2989,6 +3044,12 @@ class ProcessAutoReply implements ShouldQueue
                     }
                     return true;
                 }) !== [];
+                if ($requestedPrice !== null) {
+                    $matchingProducts = array_values(array_filter($matchingProducts, static function ($product) use ($requestedPrice): bool {
+                        return is_array($product) && is_numeric($product['price'] ?? null)
+                            && abs((float) $product['price'] - $requestedPrice) < 0.01;
+                    }));
+                }
 
                 if ($matchingProducts === [] || !$attributeMatch) {
                     $availableLines = [];
@@ -4148,6 +4209,7 @@ $aiResponse = $intro
                     'product_price'    => $checkoutState['product_price']    ?? 0,
                     'commerce_variant_id' => $checkoutState['commerce_variant_id'] ?? null,
                     'commerce_variant_title' => $checkoutState['commerce_variant_title'] ?? null,
+                    'quantity' => max(1, min(100, (int) ($checkoutState['quantity'] ?? 1))),
                     'salla_options' => $checkoutState['salla_options'] ?? [],
                     'salla_option_titles' => $checkoutState['salla_option_titles'] ?? [],
                     'salla_line_items' => $checkoutState['salla_line_items'] ?? [],
@@ -5647,6 +5709,7 @@ $aiResponse = $intro
             'product_price' => $checkoutState['product_price'] ?? 0,
             'commerce_variant_id' => $checkoutState['commerce_variant_id'] ?? null,
             'commerce_variant_title' => $checkoutState['commerce_variant_title'] ?? null,
+            'quantity' => max(1, min(100, (int) ($checkoutState['quantity'] ?? 1))),
             'full_name' => $checkoutState['full_name'] ?? $checkoutState['customer_name'] ?? null,
             'phone' => $checkoutState['customer_phone'] ?? $checkoutState['phone'] ?? '',
             'address' => $checkoutState['address'] ?? $checkoutState['customer_address'] ?? '',
@@ -5895,6 +5958,35 @@ $aiResponse = $intro
             return true;
         }
 
+        $summaryProductName = trim((string) ($checkoutState['product_name'] ?? ''));
+        $summaryPrice = !empty($checkoutState['salla_variant_price'])
+            ? $checkoutState['salla_variant_price']
+            : ($checkoutState['product_price'] ?? null);
+        if (empty($checkoutState['salla_product_id'])
+            || $summaryProductName === ''
+            || in_array(mb_strtolower($summaryProductName), ['unknown', 'selected product', 'product'], true)
+            || !is_numeric($summaryPrice)) {
+            Log::warning('Salla checkout summary blocked because selected product details were incomplete', [
+                'conversation_id' => $conversation->id,
+                'connection_id' => $commerceChannel->id,
+                'product_id_present' => !empty($checkoutState['salla_product_id']),
+                'product_name_present' => $summaryProductName !== '' && !in_array(mb_strtolower($summaryProductName), ['unknown', 'selected product', 'product'], true),
+                'price_present' => is_numeric($summaryPrice),
+            ]);
+            $conversation->update([
+                'requires_human' => true,
+                'status' => 'pending_human',
+                'escalated_at' => now(),
+                'escalation_reason' => 'salla_product_details_unavailable',
+            ]);
+            app(\App\Services\HandoffTaskService::class)->openForConversation($conversation, 'salla_product_details_unavailable');
+            $reply = $detectedLanguage === 'arabic'
+                ? 'تعذر تحميل اسم المنتج وسعره من متجر سلة، لذلك لم أعرض ملخصًا ناقصًا ولم أرسل الطلب. سيتحقق فريق المتجر من المنتج والسعر.'
+                : 'I could not load the selected product name and price from Salla, so I did not show an incomplete summary or submit the order. The store team will verify the product and price.';
+            $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_product_details_unavailable');
+            return true;
+        }
+
         $checkoutState['confirmation_state'] = 'confirmation_pending';
         unset(
             $checkoutState['confirmation_summary_message_id'],
@@ -6053,6 +6145,12 @@ $aiResponse = $intro
         $reply = $detectedLanguage === 'arabic'
             ? 'لم يتم تأكيد إرسال الطلب من متجر سلة. لن أكرر الإرسال حتى لا يتكرر الطلب؛ سيتحقق فريق المتجر من النتيجة.'
             : 'Salla did not confirm the order, so I have not marked it as placed. I will not retry automatically to avoid creating a duplicate; the store team will check the result.';
+        $conversation->update([
+            'requires_human' => true,
+            'status' => 'pending_human',
+            'escalated_at' => now(),
+            'escalation_reason' => 'salla_order_submission_unconfirmed',
+        ]);
         app(\App\Services\HandoffTaskService::class)->openForConversation($conversation, 'salla_order_submission_unconfirmed');
         $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_order_submission_unconfirmed');
         return true;
@@ -6677,7 +6775,8 @@ $aiResponse = $intro
             $orderTotal = $checkoutLineItems !== []
                 ? array_sum(array_map(static fn (array $item): float =>
                     max(0, (float) ($item['price'] ?? 0)) * max(1, (int) ($item['quantity'] ?? 1)), $checkoutLineItems))
-                : (float) (!empty($checkoutState['salla_variant_price']) ? $checkoutState['salla_variant_price'] : ($checkoutState['product_price'] ?? 0));
+                : (float) (!empty($checkoutState['salla_variant_price']) ? $checkoutState['salla_variant_price'] : ($checkoutState['product_price'] ?? 0))
+                    * max(1, min(100, (int) ($checkoutState['quantity'] ?? 1)));
             $orderItems = $checkoutLineItems !== []
                 ? array_map(static fn (array $item): array => [
                     'name' => trim((string) ($item['product_name'] ?? $item['name'] ?? 'Product')),
@@ -6687,8 +6786,8 @@ $aiResponse = $intro
                 ], $checkoutLineItems)
                 : [[
                     'name' => $checkoutState['product_name'] ?? 'Product',
-                    'price' => $orderTotal,
-                    'quantity' => 1,
+                    'price' => (float) (!empty($checkoutState['salla_variant_price']) ? $checkoutState['salla_variant_price'] : ($checkoutState['product_price'] ?? 0)),
+                    'quantity' => max(1, min(100, (int) ($checkoutState['quantity'] ?? 1))),
                 ]];
             $orderData  = [
                 'id'              => $externalOrderId,
@@ -6767,7 +6866,7 @@ $aiResponse = $intro
     {
         $summaryFields = [
             'commerce_channel_id', 'commerce_external_id', 'salla_product_id',
-            'product_name', 'product_price', 'product_currency', 'commerce_variant_id',
+            'product_name', 'product_price', 'product_currency', 'commerce_variant_id', 'quantity',
             'commerce_variant_title', 'salla_options', 'salla_option_titles', 'salla_line_items',
             'full_name', 'customer_name', 'phone', 'customer_phone', 'address', 'customer_address',
         ];
@@ -6811,7 +6910,10 @@ $aiResponse = $intro
         $showShippingQuote = $commerceChannel?->type === 'salla' && $shippingQuote !== null;
         $shippingAmount = (float) ($shippingQuote['shipping_amount'] ?? 0);
         $codFee = (float) ($shippingQuote['cod_service_amount'] ?? 0);
-        $estimatedTotal = $price !== null && $price !== '' ? (float) $price + $shippingAmount + $codFee : null;
+        $itemSubtotal = $price !== null && $price !== ''
+            ? (float) $price * ($lineItems === [] ? max(1, min(100, (int) ($checkoutState['quantity'] ?? 1))) : 1)
+            : null;
+        $estimatedTotal = $itemSubtotal !== null ? $itemSubtotal + $shippingAmount + $codFee : null;
         $shippingText = number_format($shippingAmount, 2, '.', '') . ' ' . ($shippingQuote['currency'] ?? ($currency ?: 'SAR'));
         $codFeeText = number_format($codFee, 2, '.', '') . ' ' . ($shippingQuote['currency'] ?? ($currency ?: 'SAR'));
         $totalText = $estimatedTotal !== null
@@ -6830,12 +6932,16 @@ $aiResponse = $intro
             $titles = array_values(array_unique(array_map('strval', (array) ($checkoutState['salla_option_titles'] ?? []))));
             $optionsText = $titles !== [] ? ($isArabic ? 'الخيارات: ' : 'Options: ') . implode(', ', $titles) . "\n" : '';
         }
+        $quantityText = $lineItems === []
+            ? ($isArabic ? 'الكمية: ' : 'Quantity: ') . max(1, min(100, (int) ($checkoutState['quantity'] ?? 1))) . "\n"
+            : '';
 
         if ($isArabic) {
             return "راجع ملخص طلبك:\n"
                 . "المنتج: {$productName}\n"
                 . (!empty($checkoutState['commerce_variant_title']) ? 'الخيار: ' . trim((string) $checkoutState['commerce_variant_title']) . "\n" : '')
                 . $optionsText
+                . $quantityText
                 . "السعر: {$priceText}\n"
                 . ($showShippingQuote ? "طريقة الدفع: الدفع عند الاستلام\nالشحن: {$shippingText}\nرسوم الدفع عند الاستلام: {$codFeeText}\nالإجمالي التقديري: {$totalText}\n" : '')
                 . "المتجر: {$storeName}\n"
@@ -6854,6 +6960,7 @@ $aiResponse = $intro
             . "Product: {$productName}\n"
             . (!empty($checkoutState['commerce_variant_title']) ? 'Variant: ' . trim((string) $checkoutState['commerce_variant_title']) . "\n" : '')
             . $optionsText
+            . $quantityText
             . "Price: {$priceText}\n"
             . ($showShippingQuote ? "Payment: Cash on delivery\nShipping: {$shippingText}\nCOD fee: {$codFeeText}\nEstimated total: {$totalText}\n" : '')
             . "Store: {$storeName}\n"

@@ -608,6 +608,12 @@ class OrderCheckoutService
         $existingAddressLine = \App\Services\SallaAddressParser::cleanAddress((string) ($existingState['address_line'] ?? ''));
         $mergedAddress = $extractedAddress ?? $existingAddress;
 
+        $extractedQuantity = null;
+        if (preg_match('/\b(?:quantity|qty)\s*[:=]?\s*(\d{1,2})\b|\b(\d{1,2})\s*[x×]\s*(?:items?|pieces?|units?)?\b|(?:الكمية|عدد القطع|العدد)\s*[:=]?\s*(\d{1,2})/iu', $incomingText, $quantityMatch)) {
+            $quantityValue = (int) (($quantityMatch[1] ?? '') ?: (($quantityMatch[2] ?? '') ?: ($quantityMatch[3] ?? '')));
+            if ($quantityValue >= 1 && $quantityValue <= 100) $extractedQuantity = $quantityValue;
+        }
+
         // Merge fields: preserve existing values if new extraction is null (NO OVERWRITING WITH NULL!)
         $mergedState = array_merge($existingState, array_filter([
             'salla_product_id' => $referencedProduct['salla_product_id'] ?? ($existingState['salla_product_id'] ?? null),
@@ -617,6 +623,7 @@ class OrderCheckoutService
             'product_name'     => $referencedProduct['name']             ?? ($existingState['product_name']     ?? null),
             'product_price'    => $referencedProduct['price']            ?? ($existingState['product_price']    ?? null),
             'product_currency' => $referencedProduct['currency']         ?? ($existingState['product_currency'] ?? null),
+            'quantity'         => $extractedQuantity                    ?? ($existingState['quantity'] ?? null),
             'full_name'        => $extractedName                     ?? $existingName,
             'phone'            => $extractedPhone                    ?? $existingPhone,
             'customer_phone'   => $extractedPhone                    ?? $existingPhone, // Alias for backward compatibility
@@ -1060,7 +1067,11 @@ class OrderCheckoutService
 
     public static function isExplicitOrderConfirmation(string $text): bool
     {
-        $normalized = mb_strtolower(trim($text));
+        // Chat buttons/webhook adapters sometimes send `confirm_order` or
+        // `confirm-order`; normalize separators so explicit decisions never
+        // fall through to an LLM classifier.
+        $normalized = mb_strtolower(trim(str_replace(['_', '-'], ' ', $text)));
+        $normalized = preg_replace('/\s+/u', ' ', $normalized) ?? $normalized;
         $normalized = preg_replace('/[,.!]*\s+please[.!]*$/u', '', $normalized) ?? $normalized;
 
         return (bool) preg_match(
@@ -1072,7 +1083,8 @@ class OrderCheckoutService
     /** Deterministic cancel phrases for an in-progress order (no model call). */
     public static function isExplicitOrderCancellation(string $text): bool
     {
-        $normalized = mb_strtolower(trim($text));
+        $normalized = mb_strtolower(trim(str_replace(['_', '-'], ' ', $text)));
+        $normalized = preg_replace('/\s+/u', ' ', $normalized) ?? $normalized;
 
         return (bool) preg_match(
             '/^(?:cancel(?:\s+(?:the\s+|my\s+|this\s+)?(?:order|it))?|stop|إلغاء(?:\s+(?:الطلب|الاوردر))?|الغاء(?:\s+(?:الطلب|الاوردر))?|الغي(?:\s+(?:الطلب|الاوردر))?|إلغي(?:\s+(?:الطلب|الاوردر))?)[.!\s]*$/ui',

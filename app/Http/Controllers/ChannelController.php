@@ -298,12 +298,21 @@ class ChannelController extends Controller
         $user = $request->user();
         abort_unless($user, 401);
         $business = app(\App\Services\ActiveBusiness::class)->resolve($request, permission: 'write');
+        $appId = (string) config('services.meta.app_id', '');
+        if (!preg_match('/^\\d{5,}$/', $appId)) {
+            \Log::error('Facebook OAuth cannot start because the Meta app ID is missing or invalid', [
+                'app_id_configured' => $appId !== '',
+            ]);
+            return response()->json([
+                'message' => 'Facebook sign-in is not configured correctly. Please contact support.',
+            ], 503);
+        }
+
         $state = app(OAuthStateService::class)->issue('facebook', (int) $user->id, [
             'redirect' => $request->input('return_to') === 'onboarding' ? 'onboarding' : 'dashboard', 'business_id' => $business->id,
         ]);
 
-        $appId       = env('META_APP_ID');
-        $redirectUri = env('APP_URL') . '/api/channels/callback/facebook';
+        $redirectUri = rtrim((string) config('app.url'), '/') . '/api/channels/callback/facebook';
 
         $scopes = implode(',', [
             'pages_messaging',
@@ -341,7 +350,7 @@ class ChannelController extends Controller
         $stateData = app(OAuthStateService::class)->consume('facebook', $request->query('state'));
         $userId = $stateData['user_id'] ?? null;
         if (!$userId || !\App\Models\User::whereKey($userId)->exists()) {
-            return redirect(env('FRONTEND_URL') . '/dashboard/channels?error=facebook_invalid_state');
+            return redirect(rtrim((string) config('app.frontend_url'), '/') . '/dashboard/channels?error=facebook_invalid_state');
         }
         try {
             $businessProfile = app(\App\Services\BusinessAccessService::class)->authorize(
@@ -351,7 +360,7 @@ class ChannelController extends Controller
                 hideUnauthorized: false,
             );
         } catch (\Throwable) {
-            return redirect(env('FRONTEND_URL') . '/dashboard/channels?error=facebook_invalid_state');
+            return redirect(rtrim((string) config('app.frontend_url'), '/') . '/dashboard/channels?error=facebook_invalid_state');
         }
 
         $code   = $request->get('code');
@@ -366,18 +375,27 @@ class ChannelController extends Controller
         // User denied permissions
         if ($error || !$code) {
             \Log::error('OAuth denied or no code', ['has_provider_error' => !empty($error)]);
-            return redirect(env('FRONTEND_URL') . '/dashboard/channels?error=facebook_denied');
+            return redirect(rtrim((string) config('app.frontend_url'), '/') . '/dashboard/channels?error=facebook_denied');
         }
 
         // No user ID in state
         if (!$userId) {
             \Log::error('No user ID in state');
-            return redirect(env('FRONTEND_URL') . '/dashboard/channels?error=session_expired');
+            return redirect(rtrim((string) config('app.frontend_url'), '/') . '/dashboard/channels?error=session_expired');
         }
 
-        $appId       = env('META_APP_ID');
-        $appSecret   = env('META_APP_SECRET');
-        $redirectUri = env('APP_URL') . '/api/channels/callback/facebook';
+        $appId       = (string) config('services.meta.app_id', '');
+        $appSecret   = (string) config('services.meta.app_secret', '');
+        $redirectUri = rtrim((string) config('app.url'), '/') . '/api/channels/callback/facebook';
+
+        if (!preg_match('/^\\d{5,}$/', $appId) || $appSecret === '' || $redirectUri === '/api/channels/callback/facebook') {
+            \Log::error('Facebook OAuth callback configuration is incomplete', [
+                'app_id_configured' => $appId !== '',
+                'app_secret_configured' => $appSecret !== '',
+                'app_url_configured' => $redirectUri !== '/api/channels/callback/facebook',
+            ]);
+            return redirect(rtrim((string) config('app.frontend_url'), '/') . '/dashboard/channels?error=facebook_not_configured');
+        }
 
         \Log::info('App credentials check', [
             'app_id_exists'     => !empty($appId),
@@ -402,14 +420,14 @@ class ChannelController extends Controller
 
         if (!$tokenResponse->successful()) {
             \Log::error('Token exchange FAILED');
-            return redirect(env('FRONTEND_URL') . '/dashboard/channels?error=token_failed');
+            return redirect(rtrim((string) config('app.frontend_url'), '/') . '/dashboard/channels?error=token_failed');
         }
 
         $userAccessToken = $tokenResponse->json()['access_token'] ?? null;
 
         if (!$userAccessToken) {
             \Log::error('No access token in response');
-            return redirect(env('FRONTEND_URL') . '/dashboard/channels?error=token_failed');
+            return redirect(rtrim((string) config('app.frontend_url'), '/') . '/dashboard/channels?error=token_failed');
         }
 
         \Log::info('Facebook user access token received');
@@ -467,7 +485,7 @@ class ChannelController extends Controller
 
         if (empty($pages)) {
             \Log::error('NO PAGES FOUND');
-            return redirect(env('FRONTEND_URL') . '/dashboard/channels?error=no_pages');
+            return redirect(rtrim((string) config('app.frontend_url'), '/') . '/dashboard/channels?error=no_pages');
         }
 
         // Process all pages
@@ -619,7 +637,7 @@ class ChannelController extends Controller
         \Log::info('=== FACEBOOK CALLBACK SUCCESS ===');
 
         $returnPath = ($stateData['context']['redirect'] ?? null) === 'onboarding' ? '/onboarding?success=facebook_connected&channel=facebook' : '/dashboard/channels?success=facebook_connected';
-        return redirect(env('FRONTEND_URL') . $returnPath);
+        return redirect(rtrim((string) config('app.frontend_url'), '/') . $returnPath);
     }
 
     public function disconnect(Request $request, $id)

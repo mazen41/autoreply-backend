@@ -335,9 +335,12 @@ class OrderCheckoutService
                 'commerce_variant_title', 'salla_variant_id', 'salla_variant_title',
                 'salla_variant_price', 'salla_shipping_quote', 'confirmation_summary_message_id',
                 'confirmation_summary_fingerprint', 'confirmation_summary_sent_at',
+                'order_id', 'order_number', 'order_fingerprint', 'order_product_id',
+                'order_connection_id', 'failed_order_attempts', 'provider_attempt_status',
             ] as $key) {
                 unset($existingState[$key]);
             }
+            unset($existingState['status'], $existingState['external_source']);
             $existingState['confirmation_state'] = 'selecting_salla_option';
         }
 

@@ -43,9 +43,25 @@ class HandoffTaskService
                 'due_at' => now()->addMinutes((int) config('handoff.sla_minutes', 30)),
             ])->save();
             $reopened = true;
+        } elseif (!$task->wasRecentlyCreated && ($task->reason !== $reason || $task->priority !== $priority)) {
+            // Conversations have one handoff row. Refresh an already-open task
+            // when a new failure needs attention, instead of leaving the inbox
+            // displaying an old, unrelated handoff reason.
+            $task->fill([
+                'reason' => $reason,
+                'priority' => $priority,
+                'due_at' => now()->addMinutes((int) config('handoff.sla_minutes', 30)),
+            ])->save();
+            $reopened = true;
         }
 
         if ($task->wasRecentlyCreated || $reopened) {
+            \Illuminate\Support\Facades\Log::warning('Handoff task opened or refreshed', [
+                'conversation_id' => $conversation->id,
+                'handoff_task_id' => $task->id,
+                'reason' => $reason,
+                'status' => $task->status,
+            ]);
             $this->notify($task->fresh(), $conversation);
             try {
                 $openedTask = $task->fresh();

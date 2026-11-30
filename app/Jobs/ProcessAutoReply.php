@@ -100,6 +100,15 @@ class ProcessAutoReply implements ShouldQueue
             return;
         }
 
+        // A failed checkout may pause automation for a human. Explicit cancel
+        // still has to run before either pause gate so the customer is not stuck.
+        if ($message->direction === 'inbound' && is_array($conversation->checkout_state)
+            && $this->handleExplicitCheckoutCancellation(
+                $channel, $conversation, $message, $conversation->checkout_state
+            )) {
+            return;
+        }
+
         // Default true if column is null (old rows before migration)
         if ($conversation->ai_enabled === false) {
             Log::info('ProcessAutoReply: AI disabled for this conversation (human took over)', [
@@ -706,6 +715,28 @@ class ProcessAutoReply implements ShouldQueue
         // deterministic so an AI guess cannot turn "cancel" into confirmation.
         if ($this->handleExplicitCheckoutCancellation($channel, $conversation, $message, $checkoutState)) {
             return;
+        }
+
+        $summarySentAt = $checkoutState['confirmation_summary_sent_at'] ?? null;
+        if (($checkoutState['confirmation_state'] ?? null) === 'confirmation_pending'
+            && is_string($summarySentAt)
+            && empty($checkoutState['order_id'])
+            && ($checkoutState['status'] ?? null) !== 'completed') {
+            try {
+                if (\Illuminate\Support\Carbon::parse($summarySentAt)->addMinutes(10)->isPast()) {
+                    Log::info('ProcessAutoReply: expired stale Salla checkout summary', [
+                        'conversation_id' => $conversation->id,
+                        'message_id' => $message->id,
+                    ]);
+                    $conversation->update(['checkout_state' => null]);
+                    $checkoutState = null;
+                }
+            } catch (\Throwable $exception) {
+                Log::warning('ProcessAutoReply: invalid checkout summary timestamp ignored', [
+                    'conversation_id' => $conversation->id,
+                    'exception_type' => get_class($exception),
+                ]);
+            }
         }
 
         // A browse request starts a product inquiry, even if it quotes an old
@@ -6030,6 +6061,41 @@ $aiResponse = $intro
         bool $autoSubmissionEnabled,
         string $detectedLanguage
     ): bool {
+        $productId = trim((string) ($checkoutState['salla_product_id']
+            ?? $checkoutState['commerce_external_id'] ?? ''));
+        $productName = trim((string) ($checkoutState['product_name'] ?? ''));
+        $productPrice = $checkoutState['salla_variant_price'] ?? $checkoutState['product_price'] ?? null;
+        if ($productId === '' || $productName === ''
+            || in_array(mb_strtolower($productName), ['unknown', 'selected product', 'product'], true)
+            || !is_numeric($productPrice)) {
+            // Never turn an incomplete/stale checkout into a summary with
+            // placeholder product data, or allow confirmation to reach Salla.
+            $checkoutState['confirmation_state'] = 'selecting_product';
+            unset(
+                $checkoutState['confirmation_summary_message_id'],
+                $checkoutState['confirmation_summary_fingerprint'],
+                $checkoutState['confirmation_summary_sent_at']
+            );
+            $conversation->update(['checkout_state' => $checkoutState]);
+            $reply = $detectedLanguage === 'arabic'
+                ? 'قبل ما أجهز ملخص الطلب، أحتاج أعرف المنتج الذي تريده. أرسل اسم المنتج أو صورته/رابطه، وبعدها أراجع لك المقاس والسعر والعنوان قبل التأكيد.'
+                : 'Before I prepare the order summary, please tell me which product you want. Send its name, photo, or link, and I will verify the option, price, and delivery details before you confirm.';
+            $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_checkout_product_required');
+            Log::warning('Salla confirmation stopped because product identity or price is missing', [
+                'conversation_id' => $conversation->id,
+                'connection_id' => $commerceChannel?->id,
+                'product_id_present' => $productId !== '',
+                'product_name_present' => $productName !== ''
+                    && !in_array(mb_strtolower($productName), ['unknown', 'selected product', 'product'], true),
+                'product_price_present' => is_numeric($productPrice),
+            ]);
+            return true;
+        }
+        if (empty($checkoutState['salla_product_id'])) {
+            $checkoutState['salla_product_id'] = $productId;
+            $conversation->update(['checkout_state' => $checkoutState]);
+        }
+
         if (!empty($checkoutState['salla_variant_price_unresolved'])) {
             $reply = $detectedLanguage === 'arabic'
                 ? 'لم أتمكن من التأكد من سعر المقاس من المتجر، لذلك لم أرسل الطلب. سيتحقق فريق المتجر من السعر قبل إتمامه.'
@@ -6463,8 +6529,14 @@ $aiResponse = $intro
                         'conversation_id' => $conversation->id,
                         'channel_id'      => $sallaChannel->id,
                         'exception_type' => get_class($e),
-                        'provider_http_status' => $e instanceof \App\Exceptions\SallaOrderSubmissionException ? $e->httpStatus : null,
-                        'provider_request_sent' => $e instanceof \App\Exceptions\SallaOrderSubmissionException,
+                        'provider_http_status' => $e instanceof \App\Exceptions\SallaOrderSubmissionException
+                            ? $e->httpStatus
+                            : ($e instanceof \App\Exceptions\SallaOrderValidationException ? 422 : null),
+                        'provider_validation_field_names' => $e instanceof \App\Exceptions\SallaOrderValidationException
+                            ? array_slice(array_keys($e->fields), 0, 30)
+                            : [],
+                        'provider_request_sent' => $e instanceof \App\Exceptions\SallaOrderSubmissionException
+                            || $e instanceof \App\Exceptions\SallaOrderValidationException,
                         'attempt_status' => $attempt->fresh()->status,
             'message' => \App\Services\OrderCheckoutService::maskSensitive($e->getMessage()),
             'file' => basename($e->getFile()) . ':' . $e->getLine(),
@@ -7136,10 +7208,28 @@ $aiResponse = $intro
                 : 'Your order has already been placed, so it has not been cancelled yet. I’ve asked a team member to help with your cancellation request.';
             $source = 'order_cancellation_handoff';
         } else {
-            $conversation->update(['checkout_state' => null]);
+            $updates = ['checkout_state' => null];
+            if (in_array($conversation->escalation_reason, [
+                'salla_order_submission_unconfirmed',
+                'commerce_order_submission_unconfirmed',
+                'commerce_order_creation_failed',
+                'salla_order_creation_failed',
+                'commerce_order_submission_failed',
+                'order_confirmation_disabled',
+                'salla_shipping_quote_unavailable',
+            ], true)) {
+                $updates += [
+                    'requires_human' => false,
+                    'ai_enabled' => true,
+                    'status' => 'open',
+                    'escalated_at' => null,
+                    'escalation_reason' => null,
+                ];
+            }
+            $conversation->update($updates);
             $reply = preg_match('/\p{Arabic}/u', $incoming->content)
-                ? 'تم إلغاء عملية الطلب، ولم يتم إرسال أي طلب إلى المتجر. يمكنك بدء طلب جديد في أي وقت.'
-                : 'Checkout cancelled. No order was submitted. You can start a new order whenever you’re ready.';
+                ? 'تم إلغاء الطلب، ولم يتم إرسال أي شيء إلى المتجر.'
+                : 'Order cancelled, nothing was placed.';
             $source = 'checkout_cancelled';
         }
 
@@ -7171,19 +7261,14 @@ $aiResponse = $intro
     private function isExplicitCheckoutCancellation(string $message, ?int $businessId = null): bool
     {
         $message = mb_strtolower(trim($message));
+        $message = preg_replace('/[\p{Mn}\x{0640}]/u', '', $message) ?? $message;
+        $message = preg_replace('/[\s\p{P}]+$/u', '', $message) ?? $message;
         $pattern =
             '/^(?:(?:please|kindly)\s+)?(?:cancel|stop)(?:\s+(?:(?:my|the)\s+)?(?:order|checkout))?[.!?\s]*$'
                 . '|^(?:i\s+)?(?:want|need)\s+to\s+cancel\s+(?:(?:my|the)\s+)?(?:order|checkout)[.!?\s]*$'
                 . '|^(?:i\s+)?(?:changed\s+my\s+mind|do\s+not\s+proceed|don.t\s+proceed)(?:\s+with\s+(?:the\s+)?order)?[.!?\s]*$'
-                . '|^(?:من\s+فضلك\s+)?(?:إلغاء|الغاء|ألغِ|الغي)(?:\s+(?:الطلب|طلبي|عملية\s+الطلب))?[.!؟\s]*$/u';
-        if ($businessId && \App\Models\FeatureFlag::isEnabled('salla_workflow_guardrails', $businessId)) {
-            $pattern = str_replace(
-                '$/u',
-                '|^(?:أريد|اريد|عايز|عاوز|أبغى|ابغى)\s+(?:إلغاء|الغاء|ألغي|الغي)\s+(?:الطلب|طلبي|الأوردر|الاوردر|ده|دا)[.!؟\s]*'
-                    . '|^(?:خلاص\s+)?(?:لا\s+)?(?:الغِ|الغى|الغاء|إلغاء|ألغي|الغي)(?:\s+(?:الطلب|طلبي|الأوردر|الاوردر|ده|دا))?$/u',
-                $pattern
-            );
-        }
+                . '|^(?:من\s+فضلك\s+)?(?:إلغاء|الغاء|ألغِ|الغي|الغِ|الغى)(?:\s+(?:الطلب|طلبي|عملية\s+الطلب|الأوردر|الاوردر))?$'
+                . '|^لا$/u';
         return (bool) preg_match($pattern, $message);
     }
 

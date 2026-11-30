@@ -749,6 +749,10 @@ class ProcessAutoReply implements ShouldQueue
             && (bool) preg_match('/(?:^\s*\+?[0-9][0-9\s().-]{7,17}\s*$|(?:phone|mobile|telephone|رقم\s*(?:الجوال|الهاتف))\D{0,20}\+?[0-9][0-9\s().-]{7,17}[0-9])/iu', $pendingStatusText);
         $productsContext = null;
         $msgLower = mb_strtolower($message->content);
+        $isSpecificProductQuestion = (bool) preg_match(
+            '/(?:how\s+much|what(?:\'s|\s+is)\s+the\s+price|price\s+of|do\s+you\s+have|is\s+there|available\s+in|كم\s+سعر|بكام|سعر\s+|عندكم|هل\s+يوجد|متوفر)/iu',
+            (string) $message->content
+        );
 
         // Keywords that indicate customer is asking about an EXISTING order
         $orderStatusKeywords = [
@@ -1218,13 +1222,44 @@ class ProcessAutoReply implements ShouldQueue
             // and never silently fall back to "no access". If the call fails we still
             // pass a structured error into the AI context so it can be honest about it
             // instead of hallucinating a generic "I don't have access" line.
-            if ($isProductAggregate) {
+            if ($isProductAggregate || $isSpecificProductQuestion) {
                 try {
                     $sallaService = new SallaService();
-                    $raw = $sallaService->getProductsForChannel($sallaChannel, ['per_page' => 10]);
-                    $productsAggregateContext = $sallaService->formatProductsListForAI($raw);
-                    Log::info('ProcessAutoReply: Salla products aggregate fetched', [
+                    $raw = $sallaService->getProductsForChannel($sallaChannel, ['per_page' => 15, 'page' => 1]);
+                    $catalogItems = is_array($raw['data'] ?? null) ? $raw['data'] : [];
+                    $totalProducts = (int) (data_get($raw, 'pagination.total') ?? count($catalogItems));
+                    $pageSize = max(1, (int) (data_get($raw, 'pagination.perPage') ?? data_get($raw, 'pagination.per_page') ?? 15));
+                    $pageCount = min(8, (int) (data_get($raw, 'pagination.totalPages')
+                        ?? data_get($raw, 'pagination.last_page')
+                        ?? ceil(max($totalProducts, count($catalogItems)) / $pageSize)));
+                    for ($catalogPage = 2; $catalogPage <= $pageCount; $catalogPage++) {
+                        $nextPage = $sallaService->getProductsForChannel($sallaChannel, [
+                            'per_page' => 15,
+                            'page' => $catalogPage,
+                        ]);
+                        $catalogItems = array_merge($catalogItems, is_array($nextPage['data'] ?? null) ? $nextPage['data'] : []);
+                    }
+                    $raw['data'] = $catalogItems;
+                    $productsAggregateContext = $sallaService->formatProductsListForAI(
+                        $raw,
+                        $isSpecificProductQuestion && !$isProductAggregate ? 50 : 10
+                    );
+                    $productsContext = array_map(static fn (array $item): array => [
+                        'id' => $item['id'] ?? null,
+                        'name' => $item['name'] ?? 'Unknown',
+                        'description' => $item['description'] ?? null,
+                        'categories' => $item['categories'] ?? [],
+                        'options' => $item['options'] ?? [],
+                        'price' => $item['price'] ?? null,
+                        'currency' => $item['currency'] ?? 'SAR',
+                        'available' => ($item['quantity'] ?? 1) > 0,
+                        'url' => $item['url'] ?? null,
+                        'image_url' => $item['image_url'] ?? null,
+                    ], $productsAggregateContext['items'] ?? []);
+                    Log::info('ProcessAutoReply: Salla catalog loaded for this turn', [
                         'total_count' => $productsAggregateContext['total_count'] ?? null,
+                        'returned_count' => count($productsContext),
+                        'specific_product_question' => $isSpecificProductQuestion,
                     ]);
                 } catch (\Exception $e) {
                     Log::error('ProcessAutoReply: Salla products aggregate fetch failed', ['exception_type' => get_class($e)]);
@@ -2800,7 +2835,7 @@ class ProcessAutoReply implements ShouldQueue
             })(),
             'order_data'     => $orderContext,
             'products'       => $productsContext ?? null,
-            'salla_products_aggregate' => $productsAggregateContext,
+            'salla_products_aggregate' => $isProductAggregate ? $productsAggregateContext : null,
             'salla_orders_aggregate'   => $ordersAggregateContext,
             'salla_connected'          => (bool) $sallaChannel,
             'commerce_store_connected' => (bool) $commerceChannel,
@@ -2876,16 +2911,12 @@ class ProcessAutoReply implements ShouldQueue
         // selected Salla store's synced products. If the requested item or
         // attribute is absent from that data, do not ask a vague clarification
         // or let the model invent a match; show actual available products.
-        $isSpecificProductQuestion = (bool) preg_match(
-            '/(?:how\s+much|what(?:\'s|\s+is)\s+the\s+price|price\s+of|do\s+you\s+have|is\s+there|available\s+in|كم\s+سعر|بكام|سعر\s+|عندكم|هل\s+يوجد|متوفر)/iu',
-            (string) $message->content
-        );
         if ($sallaChannel && !$isPlaceOrder && !$isProductAggregate && $isSpecificProductQuestion
             && is_array($productsContext) && $productsContext !== []) {
             $categoryAliases = [
-                ['jacket', 'جاكيت', 'جاكت'], ['blouse', 'بلوزة'],
-                ['skirt', 'تنورة'], ['dress', 'فستان'], ['pants', 'trousers', 'بنطلون'],
-                ['shirt', 'قميص'], ['t-shirt', 't shirt', 'تيشيرت'], ['shoes', 'shoe', 'حذاء', 'أحذية'],
+                ['jacket', 'jackets', 'جاكيت', 'جاكت'], ['blouse', 'blouses', 'بلوزة'],
+                ['skirt', 'skirts', 'تنورة'], ['dress', 'dresses', 'فستان'], ['pants', 'trousers', 'بنطلون'],
+                ['shirt', 'shirts', 'قميص'], ['t-shirt', 't shirt', 't-shirts', 'تيشيرت'], ['shoes', 'shoe', 'حذاء', 'أحذية'],
             ];
             $requestedCategory = null;
             foreach ($categoryAliases as $aliases) {
@@ -2903,6 +2934,7 @@ class ProcessAutoReply implements ShouldQueue
                     $searchable = mb_strtolower(implode(' ', [
                         (string) ($product['name'] ?? ''),
                         (string) ($product['description'] ?? ''),
+                        implode(' ', (array) ($product['categories'] ?? [])),
                         json_encode($product['variants'] ?? [], JSON_UNESCAPED_UNICODE) ?: '',
                         json_encode($product['options'] ?? [], JSON_UNESCAPED_UNICODE) ?: '',
                     ]));
@@ -2929,12 +2961,19 @@ class ProcessAutoReply implements ShouldQueue
                 }
                 if (preg_match('/\b(?:size\s*)?(xs|s|m|l|xl|xxl|xxxl|\d{2})\b|مقاس\s*(xs|s|m|l|xl|xxl|xxxl|\d{2})/iu', (string) $message->content, $sizeMatch)) {
                     $requestedSize = strtoupper((string) ($sizeMatch[1] ?: $sizeMatch[2]));
-                    $requestedAttributes[] = [$requestedSize];
+                    $sizeAliases = [
+                        'XS' => ['XS', 'extra small'], 'S' => ['S', 'small'],
+                        'M' => ['M', 'medium'], 'L' => ['L', 'large'],
+                        'XL' => ['XL', 'extra large'], 'XXL' => ['XXL', '2XL', 'double extra large'],
+                        'XXXL' => ['XXXL', '3XL', 'triple extra large'],
+                    ];
+                    $requestedAttributes[] = $sizeAliases[$requestedSize] ?? [$requestedSize];
                 }
 
                 $attributeMatch = $requestedAttributes === [] || array_filter($matchingProducts, static function ($product) use ($requestedAttributes): bool {
                     $searchable = mb_strtolower(implode(' ', [
                         (string) ($product['name'] ?? ''), (string) ($product['description'] ?? ''),
+                        implode(' ', (array) ($product['categories'] ?? [])),
                         json_encode($product['variants'] ?? [], JSON_UNESCAPED_UNICODE) ?: '',
                         json_encode($product['options'] ?? [], JSON_UNESCAPED_UNICODE) ?: '',
                     ]));
@@ -2958,9 +2997,16 @@ class ProcessAutoReply implements ShouldQueue
                         $productName = trim((string) ($product['name'] ?? ''));
                         if ($productName === '') continue;
                         $productPrice = $product['price'] ?? null;
-                        $availableLines[] = $productPrice !== null
+                        $optionText = collect((array) ($product['options'] ?? []))
+                            ->map(function ($option): string {
+                                if (!is_array($option)) return '';
+                                $values = array_values(array_filter(array_map('strval', (array) ($option['values'] ?? []))));
+                                return $values === [] ? '' : trim((string) ($option['name'] ?? 'Options')) . ': ' . implode(', ', $values);
+                            })
+                            ->filter()->implode('; ');
+                        $availableLines[] = ($productPrice !== null
                             ? $productName . ' — ' . $productPrice . ' ' . ($product['currency'] ?? 'SAR')
-                            : $productName;
+                            : $productName) . ($optionText !== '' ? ' (' . $optionText . ')' : '');
                     }
                     $reply = $detectedLanguage === 'arabic'
                         ? 'ما لقيت منتجًا أو خيارًا مطابقًا لطلبك في كتالوج المتجر. المنتجات المتاحة حاليًا:'
@@ -2987,19 +3033,56 @@ class ProcessAutoReply implements ShouldQueue
             return;
         }
 
-        // Salla-exclusive turns intentionally omit unrelated business memory,
-        // and this integration does not yet load delivery/payment policy
-        // settings from Salla. Answer policy questions honestly instead of
-        // letting the model fill the gap with generic industry assumptions.
+        // Salla-exclusive turns ground delivery answers in the merchant's
+        // configured shipping zones, and never infer policy from industry norms.
         $isStorePolicyQuestion = (bool) preg_match(
-            '/\b(?:delivery\s*time|shipping\s*time|how\s+long\s+(?:does\s+)?(?:delivery|shipping|it\s+take)|when\s+(?:will\s+)?(?:it|my\s+order)\s+arrive|payment\s+methods?|pay\s+by\s+card|accept\s+(?:cards?|cash\s+on\s+delivery)|return\s+policy|refund\s+policy|exchange\s+policy)\b|(?:كم\s+يوم|مدة\s+(?:التوصيل|الشحن)|متى\s+(?:يوصل|يصل)|طرق\s+الدفع|وسائل\s+الدفع|الدفع\s+ب(?:البطاقة|بطاقة)|تقبلون\s+بطاقات?|(?:هل|تقبلون).{0,20}الدفع\s+عند\s+الاستلام|سياسة\s+(?:الاسترجاع|الاستبدال)|استرجاع|استبدال)/iu',
+            '/\b(?:delivery|shipping|ship\s+to|deliver\s+to|delivery\s+time|shipping\s+time|how\s+long\s+(?:does\s+)?(?:delivery|shipping|it\s+take)|when\s+(?:will\s+)?(?:it|my\s+order)\s+arrive|payment\s+methods?|pay\s+by\s+card|accept\s+(?:cards?|cash\s+on\s+delivery)|return\s+policy|refund\s+policy|exchange\s+policy)\b|(?:الشحن|التوصيل|تشحنون|توصيل\s+إلى|توصيل\s+لـ|كم\s+يوم|مدة\s+(?:التوصيل|الشحن)|متى\s+(?:يوصل|يصل)|طرق\s+الدفع|وسائل\s+الدفع|الدفع\s+ب(?:البطاقة|بطاقة)|تقبلون\s+بطاقات?|(?:هل|تقبلون).{0,20}الدفع\s+عند\s+الاستلام|سياسة\s+(?:الاسترجاع|الاستبدال)|استرجاع|استبدال)/iu',
+            (string) $message->content
+        );
+        $isShippingPolicyQuestion = (bool) preg_match(
+            '/\b(?:delivery|shipping|ship\s+to|deliver\s+to|delivery\s+time|shipping\s+time|how\s+long\s+(?:does\s+)?(?:delivery|shipping|it\s+take)|when\s+(?:will\s+)?(?:it|my\s+order)\s+arrive)\b|(?:الشحن|التوصيل|تشحنون|توصيل\s+إلى|توصيل\s+لـ|كم\s+يوم|مدة\s+(?:التوصيل|الشحن)|متى\s+(?:يوصل|يصل))/iu',
             (string) $message->content
         );
         $isCheckoutOrPurchaseTurn = $isPlaceOrder || $isExplicitOrderConfirmationMessage || $incomingCheckoutDetails;
         if ($sallaChannel && $isStorePolicyQuestion && !$isCheckoutOrPurchaseTurn && !$isOrderStatus) {
+            $shippingLines = [];
+            try {
+                foreach ((new SallaService())->getShippingZonesForChannel($sallaChannel) as $zone) {
+                    if (!is_array($zone)) continue;
+                    $city = trim((string) (data_get($zone, 'city.name_en') ?? data_get($zone, 'city.name') ?? ''));
+                    $country = trim((string) (data_get($zone, 'country.name_en') ?? data_get($zone, 'country.name') ?? ''));
+                    $fee = data_get($zone, 'fees.amount');
+                    $currency = trim((string) data_get($zone, 'fees.currency', 'SAR'));
+                    $duration = trim((string) data_get($zone, 'duration', ''));
+                    $codFee = data_get($zone, 'cash_on_delivery.fees');
+                    $parts = array_values(array_filter([
+                        implode(', ', array_filter([$city, $country])),
+                        is_numeric($fee) ? (string) $fee . ' ' . ($currency ?: 'SAR') : null,
+                        $duration !== '' ? $duration : null,
+                        !empty(data_get($zone, 'cash_on_delivery.status')) && is_numeric($codFee)
+                            ? 'COD ' . (string) $codFee . ' ' . ($currency ?: 'SAR')
+                            : null,
+                    ]));
+                    if ($parts !== []) $shippingLines[] = implode(' — ', $parts);
+                    if (count($shippingLines) >= 8) break;
+                }
+            } catch (\Throwable $shippingException) {
+                Log::warning('Salla shipping settings could not be loaded for customer reply', [
+                    'channel_id' => $sallaChannel->id,
+                    'exception_type' => get_class($shippingException),
+                ]);
+            }
             $policyReply = $detectedLanguage === 'arabic'
-                ? 'ما عندي حاليًا معلومة مؤكدة من المتجر عن سياسة التوصيل أو الدفع أو الاسترجاع، وما أبغى أعطيك معلومة غير دقيقة. أقدر أساعدك في سؤال آخر عن المنتجات أو الطلب.'
-                : "I don't have verified store information about delivery, payment, or returns right now, and I don't want to give you an inaccurate answer. I can still help with products or your order.";
+                ? ($isShippingPolicyQuestion
+                    ? ($shippingLines !== []
+                        ? 'حسب مناطق الشحن المسجلة في المتجر، هذه التفاصيل المتاحة:' . "\n" . implode("\n", $shippingLines) . "\n" . 'قد تختلف التكلفة النهائية حسب المدينة والطلب.'
+                        : 'ما ظهرت لي تفاصيل شحن مؤكدة في إعدادات المتجر الآن. اكتب لي مدينتك لأتحقق من التغطية والتكلفة، أو أطلب من فريق المتجر التأكد لك.')
+                    : 'ما عندي معلومة مؤكدة من إعدادات المتجر عن طريقة الدفع أو الاسترجاع. أقدر أطلب من فريق المتجر التأكد لك.')
+                : ($isShippingPolicyQuestion
+                    ? ($shippingLines !== []
+                        ? "The store's configured shipping zones show:\n" . implode("\n", $shippingLines) . "\n" . 'The final fee may vary by city and order.'
+                        : "I couldn't retrieve verified shipping details from the store right now. Tell me your city and I can check coverage and cost, or I can ask the store team to confirm.")
+                    : "I don't have verified store settings for payment or returns. I can ask the store team to confirm.");
             $this->sendSallaDeterministicReply($channel, $conversation, $policyReply, $detectedLanguage, 'salla_policy_not_configured');
             return;
         }
@@ -5863,25 +5946,6 @@ $aiResponse = $intro
             return true;
         }
 
-        if (!$autoSubmissionEnabled) {
-            $reply = $detectedLanguage === 'arabic'
-                ? 'لم يتم إرسال الطلب؛ لأن الإرسال التلقائي متوقف حاليًا. سيتواصل معك أحد أفراد الفريق لمساعدتك في إتمامه.'
-                : 'Your order has not been submitted because automatic order submission is currently off. A team member will follow up to help complete it.';
-            $conversation->update([
-                'requires_human' => true,
-                'status' => 'pending_human',
-                'escalated_at' => now(),
-                'escalation_reason' => 'order_confirmation_disabled',
-            ]);
-            app(\App\Services\HandoffTaskService::class)->openForConversation(
-                $conversation,
-                'order_confirmation_disabled',
-                'normal'
-            );
-            $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_order_confirmation_disabled');
-            return true;
-        }
-
         if (empty($fieldStatus['is_complete'])) {
             $labels = $detectedLanguage === 'arabic' ? [
                 'full_name' => 'الاسم الكامل', 'phone' => 'رقم الجوال', 'address' => 'عنوان التوصيل',
@@ -5902,19 +5966,6 @@ $aiResponse = $intro
                 ? 'لم يتم إرسال الطلب بعد. أرسل البيانات الناقصة في رسالة واحدة: ' . implode('، ', $missing) . '.'
                 : 'Your order has not been submitted yet. Please send the missing details together in one message: ' . implode(', ', $missing) . '.';
             $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_checkout_fields_required');
-            return true;
-        }
-
-        if (empty($checkoutState['salla_shipping_quote'])) {
-            $reply = $detectedLanguage === 'arabic'
-                ? 'لم أتمكن من تأكيد رسوم التوصيل الآن، لذلك لم أرسل الطلب. سيتواصل معك فريق المتجر لتأكيد الإجمالي.'
-                : 'I could not confirm the delivery fee, so I have not submitted the order. The store team will confirm the total with you.';
-            $conversation->update([
-                'requires_human' => true, 'status' => 'pending_human',
-                'escalated_at' => now(), 'escalation_reason' => 'salla_shipping_quote_unavailable',
-            ]);
-            app(\App\Services\HandoffTaskService::class)->openForConversation($conversation, 'salla_shipping_quote_unavailable');
-            $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_shipping_quote_unavailable');
             return true;
         }
 
@@ -5943,6 +5994,38 @@ $aiResponse = $intro
                 $checkoutState['confirmation_summary_sent_at'] = now()->toIso8601String();
                 $conversation->update(['checkout_state' => $checkoutState]);
             }
+            return true;
+        }
+
+        if (!$autoSubmissionEnabled) {
+            $reply = $detectedLanguage === 'arabic'
+                ? 'لم يتم إرسال الطلب؛ لأن الإرسال التلقائي متوقف حاليًا. سيتواصل معك أحد أفراد الفريق لمساعدتك في إتمامه.'
+                : 'Your order has not been submitted because automatic order submission is currently off. A team member will follow up to help complete it.';
+            $conversation->update([
+                'requires_human' => true,
+                'status' => 'pending_human',
+                'escalated_at' => now(),
+                'escalation_reason' => 'order_confirmation_disabled',
+            ]);
+            app(\App\Services\HandoffTaskService::class)->openForConversation(
+                $conversation,
+                'order_confirmation_disabled',
+                'normal'
+            );
+            $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_order_confirmation_disabled');
+            return true;
+        }
+
+        if (empty($checkoutState['salla_shipping_quote'])) {
+            $reply = $detectedLanguage === 'arabic'
+                ? 'لم أتمكن من تأكيد رسوم التوصيل الآن، لذلك لم أرسل الطلب. سيتواصل معك فريق المتجر لتأكيد الإجمالي.'
+                : 'I could not confirm the delivery fee, so I have not submitted the order. The store team will confirm the total with you.';
+            $conversation->update([
+                'requires_human' => true, 'status' => 'pending_human',
+                'escalated_at' => now(), 'escalation_reason' => 'salla_shipping_quote_unavailable',
+            ]);
+            app(\App\Services\HandoffTaskService::class)->openForConversation($conversation, 'salla_shipping_quote_unavailable');
+            $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_shipping_quote_unavailable');
             return true;
         }
 

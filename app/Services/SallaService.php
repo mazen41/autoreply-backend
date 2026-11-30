@@ -155,8 +155,33 @@ class SallaService
             : $request->{strtolower($method)}($url, $data);
 
         if (!$response->successful()) {
+            $providerBody = $response->json();
+            $providerMessage = is_array($providerBody)
+                ? (data_get($providerBody, 'error.message') ?? data_get($providerBody, 'message') ?? data_get($providerBody, 'error_description'))
+                : null;
+            $safeMessage = is_string($providerMessage)
+                ? $this->sanitizeProviderErrorMessage($providerMessage, $data, $accessToken)
+                : null;
+            $providerCode = is_array($providerBody)
+                ? (data_get($providerBody, 'error.code') ?? data_get($providerBody, 'code'))
+                : null;
+            if (is_array($providerCode)) {
+                $providerCode = null;
+            }
+            $providerFields = is_array($providerBody)
+                ? (data_get($providerBody, 'fields') ?? data_get($providerBody, 'error.fields') ?? data_get($providerBody, 'errors') ?? data_get($providerBody, 'data.errors') ?? [])
+                : [];
+            $providerFieldNames = is_array($providerFields)
+                ? array_slice(array_values(array_filter(array_map(
+                    static fn ($field) => preg_match('/^[A-Za-z0-9_.\[\]-]{1,100}$/', (string) $field) ? (string) $field : null,
+                    array_keys($providerFields)
+                ))), 0, 30)
+                : [];
             Log::error("Salla API call failed: {$method} {$url}", [
                 'status' => $response->status(),
+                'provider_code' => is_scalar($providerCode) ? mb_substr((string) $providerCode, 0, 100) : null,
+                'provider_message' => $safeMessage,
+                'provider_field_names' => $providerFieldNames,
             ]);
 
             if ($response->status() === 429) {
@@ -1731,6 +1756,15 @@ class SallaService
         return $this->apiCallForChannel($channel, 'GET', '/products', $params);
     }
 
+    /** Fetch merchant-configured shipping zones (duration, rates and COD fees). */
+    public function getShippingZonesForChannel(Channel $channel): array
+    {
+        $response = $this->apiCallForChannel($channel, 'GET', '/shipping/zones');
+        $zones = $response['data'] ?? [];
+
+        return is_array($zones) ? (array_is_list($zones) ? $zones : [$zones]) : [];
+    }
+
     /** Return normalized variant/required options for one product in this Salla store. */
     public function getProductOptionsForChannel(Channel $channel, string $productId): array
     {
@@ -1986,7 +2020,7 @@ class SallaService
      * total count (from pagination metadata, falling back to the returned page size),
      * the returned count, and up to 10 items for display.
      */
-    public function formatProductsListForAI(array $productsResponse): array
+    public function formatProductsListForAI(array $productsResponse, int $maxItems = 10): array
     {
         $products   = $productsResponse['data'] ?? [];
         $pagination = $productsResponse['pagination'] ?? [];
@@ -2021,14 +2055,28 @@ class SallaService
             $currency = is_array($rawPrice)
                 ? ($rawPrice['currency_code'] ?? $rawPrice['currency'] ?? 'SAR')
                 : ($product['currency'] ?? 'SAR');
+            $rawDescription = $product['description'] ?? null;
+            if (is_array($rawDescription)) $rawDescription = $rawDescription['en'] ?? $rawDescription['ar'] ?? null;
+            $categoryNames = collect((array) ($product['categories'] ?? []))
+                ->filter(fn ($category) => is_array($category))
+                ->map(function (array $category): ?string {
+                    $label = $category['name'] ?? null;
+                    if (is_array($label)) $label = $label['en'] ?? $label['ar'] ?? null;
+                    return is_string($label) && trim($label) !== '' ? trim($label) : null;
+                })->filter()->unique()->take(5)->values()->all();
             $items[] = [
                 'id' => $product['id'] ?? null,
                 'sku' => $product['sku'] ?? null,
                 'name' => trim($name) !== '' ? trim($name) : 'Unknown',
+                'url' => data_get($product, 'urls.customer') ?? ($product['url'] ?? null),
                 'price' => $price,
                 'currency' => $currency,
-                'quantity' => $product['quantity'] ?? $product['stock_quantity'] ?? null,
+                'quantity' => $product['quantity'] ?? $product['stock_quantity']
+                    ?? (array_key_exists('is_available', $product) ? ($product['is_available'] ? 1 : 0) : null),
                 'image_url' => $this->extractImageUrl($product),
+                'description' => is_string($rawDescription) ? trim(strip_tags($rawDescription)) : null,
+                'categories' => $categoryNames,
+                'options' => $this->formatProductOptionsForCatalog($product['options'] ?? []),
             ];
         }
 
@@ -2037,8 +2085,54 @@ class SallaService
             'returned_count' => count($products),
             'per_page'       => $pagination['per_page'] ?? null,
             'current_page'   => $pagination['current_page'] ?? null,
-            'items'          => array_slice($items, 0, 10),
+            'items'          => array_slice($items, 0, max(1, min(50, $maxItems))),
         ];
+    }
+
+    /** Keep only customer-facing option labels and values from a Salla product. */
+    private function formatProductOptionsForCatalog(mixed $rawOptions): array
+    {
+        if (!is_array($rawOptions)) return [];
+
+        return collect($rawOptions)->filter(fn ($option) => is_array($option))
+            ->map(function (array $option): array {
+                $name = $option['name'] ?? null;
+                if (is_array($name)) $name = $name['en'] ?? $name['ar'] ?? null;
+                $values = collect($option['values'] ?? [])->filter(fn ($value) => is_array($value) && empty($value['is_out_of_stock']))
+                    ->map(function (array $value): ?string {
+                        $label = $value['name'] ?? null;
+                        if (is_array($label)) $label = $label['en'] ?? $label['ar'] ?? null;
+                        return is_string($label) && trim($label) !== '' ? trim($label) : null;
+                    })->filter()->unique()->take(20)->values()->all();
+
+                return ['name' => is_string($name) ? trim($name) : null, 'values' => $values];
+            })->filter(fn ($option) => $option['values'] !== [])
+            ->take(10)->values()->all();
+    }
+
+    /** Sanitize provider diagnostics before they enter application logs. */
+    private function sanitizeProviderErrorMessage(string $message, array $requestData, string $accessToken): string
+    {
+        $sensitiveValues = [];
+        $collect = function (mixed $value) use (&$collect, &$sensitiveValues): void {
+            if (!is_array($value)) return;
+            foreach ($value as $key => $nested) {
+                if (is_string($nested) && in_array(strtolower((string) $key), [
+                    'name', 'full_name', 'phone', 'mobile', 'email', 'address', 'address_line',
+                    'postal_code', 'short_address', 'building_number', 'additional_number', 'street_number',
+                ], true) && trim($nested) !== '') {
+                    $sensitiveValues[] = trim($nested);
+                }
+                $collect($nested);
+            }
+        };
+        $collect($requestData);
+        foreach (array_unique($sensitiveValues) as $sensitiveValue) {
+            $message = str_ireplace($sensitiveValue, '[redacted]', $message);
+        }
+        if ($accessToken !== '') $message = str_replace($accessToken, '[redacted]', $message);
+
+        return mb_substr(\App\Services\OrderCheckoutService::maskSensitive($message), 0, 240);
     }
 
     /**

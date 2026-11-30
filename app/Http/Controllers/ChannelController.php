@@ -942,40 +942,61 @@ class ChannelController extends Controller
             ->get();
 
         foreach ($bots as $bot) {
-            // Count how many pivot rows this bot has that point to a currently
-            // connected channel — if none, auto-register the new store.
-            $hasConnected = \Illuminate\Support\Facades\DB::table('bot_ecommerce_connections as bec')
+            $hasConnectedDefault = \Illuminate\Support\Facades\DB::table('bot_ecommerce_connections as bec')
                 ->join('channels as c', 'c.id', '=', 'bec.ecommerce_connection_id')
                 ->where('bec.bot_id', $bot->id)
+                ->where('bec.is_enabled', true)
+                ->where('bec.is_default', true)
                 ->where('c.status', 'connected')
                 ->exists();
 
-            if ($hasConnected) {
-                // Bot already has a configured store; leave it alone.
-                Log::info('Salla channel sync: bot already has a connected store, skipping auto-register', [
-                    'bot_id'     => $bot->id,
-                    'channel_id' => $channel->id,
-                ]);
-                continue;
-            }
-
-            // Insert or update the pivot row: enabled + default (since it's the
-            // only store for this bot right now).
+            // Every newly connected commerce store becomes available to an
+            // active bot. Preserve an existing default; this store becomes the
+            // default only when the bot did not have one already.
             \Illuminate\Support\Facades\DB::table('bot_ecommerce_connections')
                 ->upsert(
                     [
                         'bot_id'                 => $bot->id,
                         'ecommerce_connection_id' => $channel->id,
                         'is_enabled'             => true,
-                        'is_default'             => true,
+                        'is_default'             => !$hasConnectedDefault,
                     ],
                     ['bot_id', 'ecommerce_connection_id'],
-                    ['is_enabled', 'is_default']
+                    ['is_enabled']
                 );
+
+            if (!$hasConnectedDefault) {
+                \Illuminate\Support\Facades\DB::table('bot_ecommerce_connections')
+                    ->where('bot_id', $bot->id)
+                    ->update(['is_default' => false]);
+                \Illuminate\Support\Facades\DB::table('bot_ecommerce_connections')
+                    ->where('bot_id', $bot->id)
+                    ->where('ecommerce_connection_id', $channel->id)
+                    ->update(['is_default' => true]);
+            }
+
+            // Auto-route Facebook channels with no explicit store choice to
+            // this newly connected Salla store. Existing manual routes remain
+            // untouched, so connecting another store cannot steal traffic.
+            $facebookChannelIds = \App\Models\Channel::query()
+                ->where('business_id', $businessId)
+                ->where('type', 'facebook')
+                ->where('status', 'connected')
+                ->whereHas('bots', fn ($query) => $query->where('bots.id', $bot->id))
+                ->pluck('channels.id');
+            if ($facebookChannelIds->isNotEmpty()) {
+                \Illuminate\Support\Facades\DB::table('bot_channels')
+                    ->where('bot_id', $bot->id)
+                    ->whereIn('channel_id', $facebookChannelIds)
+                    ->whereNull('ecommerce_connection_id')
+                    ->update(['ecommerce_connection_id' => $channel->id]);
+            }
 
             Log::info('Salla channel auto-registered to bot', [
                 'bot_id'     => $bot->id,
                 'channel_id' => $channel->id,
+                'preserved_existing_default' => $hasConnectedDefault,
+                'facebook_channels_auto_routed' => $facebookChannelIds->count(),
             ]);
         }
     }

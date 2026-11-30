@@ -56,6 +56,9 @@ class AICapabilitiesService
     private static function getUltimateSystemPrompt(array $context = []): string
     {
         $businessName     = $context['business_name'] ?? 'our business';
+        if (in_array(mb_strtolower(trim((string) $businessName)), ['nazbiz', 'naz biz'], true)) {
+            $businessName = 'Nazeer Business';
+        }
         $platform         = $context['platform']      ?? 'whatsapp';
         $language         = $context['language']      ?? 'english';
         $hasKnowledgeBase = !empty($context['knowledge_base']);
@@ -352,7 +355,17 @@ ROLE;
                 $p .= "LIVE PRODUCT DATA (fetched from the connected store):\n";
                 $p .= "Total products in store: {$pa['total_count']}\n";
                 foreach (($pa['items'] ?? []) as $i => $item) {
-                    $p .= ($i + 1) . ". {$item['name']} — {$item['price']} {$item['currency']}\n";
+                    $details = [];
+                    foreach ((array) ($item['options'] ?? []) as $option) {
+                        if (!is_array($option)) continue;
+                        $values = array_values(array_filter(array_map('strval', (array) ($option['values'] ?? []))));
+                        if ($values !== []) $details[] = trim((string) ($option['name'] ?? 'Options')) . ': ' . implode(', ', $values);
+                    }
+                    if ($details === [] && !empty($item['description'])) {
+                        $details[] = mb_substr(trim((string) $item['description']), 0, 100);
+                    }
+                    $detailsText = $details !== [] ? ' — ' . implode('; ', $details) : '';
+                    $p .= ($i + 1) . ". {$item['name']} — {$item['price']} {$item['currency']}{$detailsText}\n";
                 }
                 $p .= "\nState the total count plainly and, if helpful, list a few examples above. Do NOT say you lack access — you just fetched this. intent = question\n\n";
             }
@@ -506,7 +519,16 @@ ROLE;
                 $cur       = $product['currency'] ?? 'SAR';
                 $avail     = ($product['available'] ?? true) ? '✅ Available' : '❌ Out of stock';
                 $url       = !empty($product['url']) ? " — {$product['url']}" : '';
-                $productList .= "{$num}. {$name} — {$price} {$cur} {$avail}{$url}\n";
+                $optionDetails = [];
+                foreach ((array) ($product['options'] ?? []) as $option) {
+                    if (!is_array($option)) continue;
+                    $values = array_values(array_filter(array_map('strval', (array) ($option['values'] ?? []))));
+                    if ($values !== []) $optionDetails[] = trim((string) ($option['name'] ?? 'Options')) . ': ' . implode(', ', $values);
+                }
+                $categories = array_values(array_filter(array_map('strval', (array) ($product['categories'] ?? []))));
+                if ($categories !== []) $optionDetails[] = 'Category: ' . implode(', ', $categories);
+                $details = $optionDetails !== [] ? ' — ' . implode('; ', $optionDetails) : '';
+                $productList .= "{$num}. {$name} — {$price} {$cur} {$avail}{$details}{$url}\n";
             }
 
             $p .= "✅ AVAILABLE PRODUCTS:\n{$productList}\n";

@@ -960,6 +960,17 @@ class ProcessAutoReply implements ShouldQueue
             '/\b(?:full\s+name|name|phone|mobile|address|delivery\s+address|city|building|street|postal|zip|cash\s+on\s+delivery|cod)\b|رقم\s*(?:الجوال|الهاتف)|(?:الاسم|اسمي|المدينة|مدينة\s*التوصيل|العنوان|عنوان\s*التوصيل|رقم\s*(?:المبنى|الشارع)|الدفع\s*عند\s*الاستلام)/iu',
             (string) $message->content
         );
+        $isSallaOrderSummaryRequest = (bool) preg_match(
+            '/\b(?:show|see|review|send|give\s+me)\b.{0,35}\b(?:order\s+)?summary\b|\bsummary\s+(?:please|now)\b|(?:ملخص|ملخّص)\s*(?:الطلب|طلبي)?|اعرض\s*(?:لي\s*)?(?:ملخص|ملخّص)\s*(?:الطلب|طلبي)?/iu',
+            (string) $message->content
+        );
+        if ($sallaChannel && !empty($checkoutState['salla_product_id']) && $isSallaOrderSummaryRequest && !$isExplicitOrderStatusRequest) {
+            // A request to review an existing checkout is a deterministic
+            // checkout action, not a fresh product query for the model.
+            $isPlaceOrder = true;
+            $isProductAggregate = false;
+            $isOrderAggregate = false;
+        }
         if (!empty($checkoutState['salla_product_id'])
             && ($incomingCheckoutDetails || ($checkoutState['confirmation_state'] ?? null) === 'collecting_info')
             && !$isExplicitOrderStatusRequest) {
@@ -1295,6 +1306,60 @@ class ProcessAutoReply implements ShouldQueue
                 } catch (\Exception $e) {
                     Log::error('ProcessAutoReply: Salla products aggregate fetch failed', ['exception_type' => get_class($e)]);
                     $productsAggregateContext = ['error' => $e->getMessage()];
+                }
+            }
+
+            if ($isProductAggregate && !$isSpecificProductQuestion && !empty($productsAggregateContext['items'])) {
+                // Catalog browsing is grounded in the fetched Salla catalog.
+                // Render its numbered list in code so a short request cannot
+                // turn into an unsupported-photo fallback or an invented list.
+                $choiceMetadata = [];
+                $productLines = [];
+                foreach ((array) $productsAggregateContext['items'] as $item) {
+                    if (!is_array($item)) continue;
+                    $id = (string) ($item['id'] ?? '');
+                    $name = trim((string) ($item['name'] ?? ''));
+                    if ($id === '' || $name === '') continue;
+                    $options = collect((array) ($item['options'] ?? []))
+                        ->map(function ($option): string {
+                            if (!is_array($option)) return '';
+                            $values = array_values(array_filter(array_map('strval', (array) ($option['values'] ?? []))));
+                            return $values === [] ? '' : trim((string) ($option['name'] ?? '')) . ': ' . implode(', ', $values);
+                        })->filter()->implode('; ');
+                    $price = is_numeric($item['price'] ?? null)
+                        ? ' — ' . $item['price'] . ' ' . ($item['currency'] ?? 'SAR')
+                        : '';
+                    $line = (count($productLines) + 1) . '. ' . $name . $price;
+                    if ($options !== '') $line .= ' (' . $options . ')';
+                    if (!empty($item['url'])) $line .= ' — ' . $item['url'];
+                    $productLines[] = $line;
+                    $choiceMetadata[] = [
+                        'id' => $id,
+                        'salla_product_id' => $id,
+                        'commerce_external_id' => $id,
+                        'commerce_channel_id' => (int) ($item['commerce_channel_id'] ?? $sallaChannel->id),
+                        'provider' => 'salla',
+                        'name' => $name,
+                        'price' => is_numeric($item['price'] ?? null) ? (float) $item['price'] : null,
+                        'currency' => (string) ($item['currency'] ?? 'SAR'),
+                        'sku' => $item['sku'] ?? null,
+                        'available' => (bool) (($item['quantity'] ?? 1) > 0),
+                        'stock_quantity' => (int) ($item['quantity'] ?? 0),
+                    ];
+                }
+                if ($productLines !== []) {
+                    $reply = $detectedLanguage === 'arabic'
+                        ? 'دي بعض المنتجات المتاحة عندنا:' . "\n" . implode("\n", $productLines) . "\n" . 'اختار منتجًا برقم القائمة أو اسمه، ولو عايز تفاصيل منتج معين ابعت رقمه.'
+                        : 'Here are some products available in the store:' . "\n" . implode("\n", $productLines) . "\n" . 'Reply with a list number or product name to see details.';
+                    $this->sendSallaDeterministicReply(
+                        $channel,
+                        $conversation,
+                        $reply,
+                        $detectedLanguage,
+                        'salla_product_catalog_list',
+                        ['pending_product_choices' => $choiceMetadata, 'pending_product_choice_intent' => 'question']
+                    );
+                    return;
                 }
             }
 
@@ -2648,12 +2713,59 @@ class ProcessAutoReply implements ShouldQueue
         // without depending on the AI service being available.
         if ($sallaChannel
             && $commerceChannel?->type === 'salla'
+            && ($isPlaceOrder || $isSallaOrderSummaryRequest)
+            && empty($updatedCheckoutState['salla_product_id'])
+            && !$containsConfirmPhrase
+            && !$isOrderStatus
+            && !$isProductBrowseMessage) {
+            // Never let the model invent a placeholder item or claim an order
+            // was submitted when the customer has not chosen a real product.
+            $choices = [];
+            $lines = [];
+            foreach (array_slice(is_array($productsContext) ? $productsContext : [], 0, 8) as $product) {
+                if (!is_array($product)) continue;
+                $id = (string) ($product['commerce_external_id'] ?? $product['salla_product_id'] ?? $product['id'] ?? '');
+                $name = trim((string) ($product['name'] ?? ''));
+                if ($id === '' || $name === '') continue;
+                $candidate = [
+                    'id' => $id,
+                    'salla_product_id' => $id,
+                    'commerce_external_id' => $id,
+                    'commerce_channel_id' => (int) ($product['commerce_channel_id'] ?? $commerceChannel->id),
+                    'provider' => 'salla',
+                    'name' => $name,
+                    'price' => is_numeric($product['price'] ?? null) ? (float) $product['price'] : null,
+                    'currency' => (string) ($product['currency'] ?? 'SAR'),
+                    'sku' => $product['sku'] ?? null,
+                    'available' => (bool) ($product['available'] ?? true),
+                    'stock_quantity' => (int) ($product['stock_quantity'] ?? $product['quantity'] ?? 0),
+                ];
+                $choices[] = $candidate;
+                $price = is_numeric($candidate['price']) ? ' — ' . $candidate['price'] . ' ' . $candidate['currency'] : '';
+                $lines[] = (count($lines) + 1) . '. ' . $name . $price;
+            }
+            $reply = $detectedLanguage === 'arabic'
+                ? ($lines !== [] ? 'اختار المنتج اللي تحب تطلبه برقم الاختيار أو اسمه:' . "\n" . implode("\n", $lines) : 'لسه ما اخترتش منتجًا للطلب. اكتب اسم المنتج أو ابعت صورته عشان أقدر أجهز الطلب.')
+                : ($lines !== [] ? 'Which product would you like to order? Reply with its number or exact name:' . "\n" . implode("\n", $lines) : 'I do not have a product selected for this order yet. Tell me the product name or send its link so I can prepare it.');
+            $this->sendSallaDeterministicReply(
+                $channel,
+                $conversation,
+                $reply,
+                $detectedLanguage,
+                'salla_checkout_product_required',
+                $choices !== [] ? ['pending_product_choices' => $choices, 'pending_product_choice_intent' => 'place_order'] : []
+            );
+            return;
+        }
+
+        if ($sallaChannel
+            && $commerceChannel?->type === 'salla'
             && !empty($updatedCheckoutState['salla_product_id'])
             && !$containsConfirmPhrase
             && !$isOrderStatus
             && !$isProductBrowseMessage
             && ($isPlaceOrder || $isSallaOptionFollowUp || $sallaOptionChosenThisMessage
-                || ($hasActiveSallaCheckout && $incomingCheckoutDetails))) {
+                || ($hasActiveSallaCheckout && ($incomingCheckoutDetails || $isSallaOrderSummaryRequest)))) {
             if ($this->handleSallaCheckoutWithoutAi(
                 $channel,
                 $conversation,
@@ -3138,7 +3250,14 @@ class ProcessAutoReply implements ShouldQueue
                         'salla_product_no_exact_match',
                         [
                             'pending_product_choices' => $availableCandidates,
-                            'pending_product_choice_intent' => 'question',
+                            // Preserve the original customer's purpose across a
+                            // numeric answer. A size/price inquiry stays a
+                            // question; an order request resumes checkout.
+                            'pending_product_choice_intent' =>
+                                $referencedProductResolver->hasOrderingLanguage((string) $message->content)
+                                || \App\Services\ShopifyOrderIntent::wantsToOrder((string) $message->content)
+                                    ? 'place_order'
+                                    : 'question',
                         ]
                     );
                     return;
@@ -4206,6 +4325,20 @@ $aiResponse = $intro
         // dashboard can compute real per-message statistics. Normalization
         // keeps confidence on the app's canonical 0–1 scale regardless of what
         // the AI model returns (some providers return 0–100).
+        $replyMetadata = null;
+        if ($isOrderSummaryMessage) {
+            $replyMetadata = ['order_summary' => true];
+        } elseif ($referenceResolution['resolution'] === 'resolved_recent' && $referenceIntent === 'place_order') {
+            $replyMetadata = ['pending_product_confirmation' => [
+                'commerce_channel_id' => $referencedProduct['commerce_channel_id'] ?? null,
+                'commerce_external_id' => $referencedProduct['commerce_external_id'] ?? null,
+            ]];
+        } elseif ($referenceResolution['resolution'] === 'ambiguous' && !empty($referenceResolution['candidates'])) {
+            $replyMetadata = [
+                'pending_product_choices' => array_values($referenceResolution['candidates']),
+                'pending_product_choice_intent' => $isPlaceOrder ? 'place_order' : 'question',
+            ];
+        }
         $replyMessage = Message::create([
             'conversation_id' => $message->conversation_id,
             'content' => $aiResponse,
@@ -4214,19 +4347,7 @@ $aiResponse = $intro
             'is_ai' => true,
             'source' => 'ai',
             'send_status' => 'pending',
-            'metadata' => $isOrderSummaryMessage
-                ? ['order_summary' => true]
-                : (($referenceResolution['resolution'] === 'resolved_recent' && $referenceIntent === 'place_order')
-                    ? ['pending_product_confirmation' => [
-                        'commerce_channel_id' => $referencedProduct['commerce_channel_id'] ?? null,
-                        'commerce_external_id' => $referencedProduct['commerce_external_id'] ?? null,
-                    ]]
-                    : (($referenceResolution['resolution'] === 'ambiguous' && !empty($referenceResolution['candidates']))
-                        // Pin the exact numbered list shown to the customer, in order, so a bare
-                        // "1" reply next turn maps deterministically to THIS list — never a
-                        // freshly re-queried "recent products" set and never an AI guess.
-                        ? ['pending_product_choices' => array_values($referenceResolution['candidates'])]
-                        : null)),
+            'metadata' => $replyMetadata,
             'confidence_score' => self::normalizeConfidenceScore($aiResult['confidence'] ?? null),
             'detected_dialect' => in_array($detectedDialect, ['egyptian', 'gulf', 'msa', 'mixed']) ? $detectedDialect : null,
             'intent' => $intent,
@@ -4680,6 +4801,7 @@ $aiResponse = $intro
         );
         // Block claimed-action hallucinations across ALL conversation states.
         if (\App\Models\FeatureFlag::isEnabled('ai_action_claim_guard', (int) $conversation->business_id)
+            && !($sallaChannel && $isOrderSummaryMessage)
             && ($orderCreationFailedReason ?? null) !== 'order_confirmation_disabled') {
             $successfulActionTypes = \App\Models\AiActionLog::query()
                 ->where('conversation_id', $conversation->id)
@@ -4704,13 +4826,23 @@ $aiResponse = $intro
         $greetingGuard = app(\App\Services\GreetingRepeatGuard::class)->apply($message, (string) $aiResponse);
         $aiResponse = $greetingGuard['reply'];
 
-        $claimGuard = app(\App\Services\OrderClaimGuard::class)->inspect(
-            $conversation,
-            (string) $aiResponse,
-            $guardCheckoutState,
-            $fieldStatus['missing_fields'] ?? [],
-            $detectedLanguage
-        );
+        $claimGuard = $sallaChannel && $isOrderSummaryMessage
+            ? [
+                'allowed' => true,
+                'should_send_order_summary' => false,
+                'replacement' => null,
+                'requires_handoff' => false,
+                'decision' => 'skipped',
+                'reason' => 'deterministic_salla_summary',
+                'order_record_present' => false,
+            ]
+            : app(\App\Services\OrderClaimGuard::class)->inspect(
+                $conversation,
+                (string) $aiResponse,
+                $guardCheckoutState,
+                $fieldStatus['missing_fields'] ?? [],
+                $detectedLanguage
+            );
         if (
             !$claimGuard['allowed']
             && !empty($claimGuard['should_send_order_summary'])
@@ -4805,7 +4937,8 @@ $aiResponse = $intro
             ]);
         }
 
-        if (\App\Models\FeatureFlag::isEnabled('ai_action_claim_guard', (int) $conversation->business_id)) {
+        if (\App\Models\FeatureFlag::isEnabled('ai_action_claim_guard', (int) $conversation->business_id)
+            && !($sallaChannel && $isOrderSummaryMessage)) {
             $actionClaimGuard = app(\App\Services\AIActionClaimGuard::class)->inspect(
                 (string) $aiResponse,
                 $detectedLanguage
@@ -5500,6 +5633,12 @@ $aiResponse = $intro
 
     private function sendReply(Channel $channel, Conversation $conversation, Message $replyMessage, array $images = []): bool
     {
+        // Outbound messages created by several deterministic branches only
+        // carry conversation_id. Persist channel_id centrally so delivery
+        // health queries can reliably attribute failures to this channel.
+        if (empty($replyMessage->channel_id)) {
+            $replyMessage->forceFill(['channel_id' => $channel->id])->save();
+        }
         $senderId = $conversation->sender_id;
         $content = $replyMessage->content;
 

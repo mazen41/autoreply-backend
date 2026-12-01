@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Models\Channel;
+use App\Models\Conversation;
 use App\Services\SallaService;
 use App\Services\OAuthStateService;
 use App\Jobs\SyncSallaProducts;
@@ -218,7 +219,12 @@ class ChannelController extends Controller
                     ? ($activeBots->count() > 1 ? 'multiple_active_agents_without_primary' : 'no_active_agent')
                     : null);
             $recentOutboundFailures = \App\Models\Message::query()
-                ->where('channel_id', $channel->id)
+                ->where(function ($query) use ($channel): void {
+                    $query->where('channel_id', $channel->id)
+                        ->orWhereIn('conversation_id', Conversation::query()
+                            ->select('id')
+                            ->where('channel_id', $channel->id));
+                })
                 ->where('direction', 'outbound')
                 ->whereIn('send_status', ['failed', 'blocked'])
                 ->where('created_at', '>=', now()->subMinutes(15))

@@ -58,7 +58,11 @@ class ReferencedProductResolver
             ->where('direction', 'outbound')
             ->where(function ($query): void {
                 $query->where('is_ai', true)
-                    ->orWhere('source', 'salla_product_no_exact_match');
+                    ->orWhereIn('source', [
+                        'salla_product_no_exact_match',
+                        'salla_product_catalog_list',
+                        'salla_checkout_product_required',
+                    ]);
             })
             ->where('id', '<', $message->id)
             ->whereNotNull('metadata')

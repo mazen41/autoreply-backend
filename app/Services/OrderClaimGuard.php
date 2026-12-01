@@ -21,14 +21,18 @@ class OrderClaimGuard
         $orderPresent = $attempt !== null;
 
         if ($claimsCompletion && !$orderPresent) {
+            // No order attempt exists, so the claim is unsupported. Say the order
+            // has not been submitted and ask for what is missing, or review the
+            // summary. Never escalate for an order that was not attempted.
             return [
                 'allowed' => false,
                 'blocked' => true,
-                'requires_handoff' => true,
+                'requires_handoff' => false,
                 'decision' => 'blocked',
                 'claims_completion' => true,
                 'order_record_present' => false,
                 'reason' => $missingFields ? 'missing_' . $missingFields[0] : 'no_matching_completed_order',
+                'should_send_order_summary' => $missingFields === [],
                 'replacement' => $this->replacement($missingFields, $language),
             ];
         }
@@ -209,8 +213,8 @@ class OrderClaimGuard
         }
 
         if ($language === 'arabic') {
-            return 'لا أستطيع التأكد من إرسال الطلب، لذلك لم يتم تأكيده بعد. سيتحقق أحد أعضاء الفريق من الطلب ويتابع معك قريبًا.';
+            return 'لم يتم إرسال الطلب بعد. راجع ملخص الطلب وأرسل «تأكيد الطلب» عندما تكون جاهزًا.';
         }
-        return 'I can’t verify that the order was submitted, so it is not confirmed yet. A team member will check it and follow up shortly.';
+        return 'The order has not been submitted yet. Please review the order summary and reply "confirm order" when you are ready.';
     }
 }

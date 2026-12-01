@@ -126,6 +126,34 @@ class ConfirmationGuard
         return $reply;
     }
 
+    /**
+     * Block any claim that an item was added to the order when the saved
+     * checkout state does not hold that product for this store.
+     */
+    public static function blockUnsavedItemClaim(string $reply, bool $itemSaved, string $language = 'other'): string
+    {
+        if ($itemSaved) {
+            return $reply;
+        }
+
+        $claimsAdded = preg_match(
+            '/\badded\b[^.!?\n]{0,50}\b(?:to\s+(?:your|the)\s+(?:order|cart|basket))\b|\bi\s+(?:have\s+)?added\b[^.!?\n]{0,40}\b(?:order|cart|basket)\b|تم\s*(?:إضافة|اضافة)[^.!?\n]{0,40}(?:الطلب|السلة)|أضفت[^.!?\n]{0,40}(?:الطلب|السلة)|اضفت[^.!?\n]{0,40}(?:الطلب|السلة)/iu',
+            $reply
+        ) === 1;
+
+        if (!$claimsAdded) {
+            return $reply;
+        }
+
+        \Illuminate\Support\Facades\Log::warning('ConfirmationGuard: blocked unsaved item claim', [
+            'claim_type' => 'item_added',
+        ]);
+
+        return $language === 'arabic'
+            ? 'لم أضف المنتج إلى طلبك بعد. أرسل رقم المنتج من القائمة أو اسمه بالضبط حتى أختاره لك.'
+            : "I haven't added that item to your order yet. Please reply with its list number or exact name so I can select it.";
+    }
+
     /** Block order-progress promises unless this turn created a real order. */
     public static function blockUngroundedOrderProgressClaim(string $reply, bool $orderCreatedThisTurn, string $language = 'other'): string
     {

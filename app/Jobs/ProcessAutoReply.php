@@ -1017,6 +1017,23 @@ class ProcessAutoReply implements ShouldQueue
             $isPlaceOrder = false;
         }
 
+        // A number picked from a Salla catalog list is a product selection.
+        // Start checkout deterministically so this turn never reaches the LLM.
+        if ($sallaChannel
+            && ($referenceResolution['match_method'] ?? null) === 'choice_number'
+            && ($referenceResolution['resolution'] ?? null) === 'resolved') {
+            $isPlaceOrder = true;
+            $isProductAggregate = false;
+            $isOrderAggregate = false;
+            $isOrderStatus = false;
+            Log::info('ProcessAutoReply: numbered product choice routed to deterministic checkout', [
+                'conversation_id' => $conversation->id,
+                'message_id' => $message->id,
+                'choice_number' => $referenceResolution['product']['display_number'] ?? null,
+                'product_id' => (string) ($referenceResolution['product']['salla_product_id'] ?? ''),
+            ]);
+        }
+
         // A product reference may provide context, but it must not overwrite
         // an explicit status question or a confirmation of the held checkout.
         if ($isExplicitOrderConfirmationMessage) {
@@ -3393,16 +3410,23 @@ class ProcessAutoReply implements ShouldQueue
             // providers are rate-limited or unavailable.
             $aiFailureKey = 'ai_reply_failures:conversation:' . $conversation->id;
             $aiFailureCode = (string) ($aiResult['failure_code'] ?? data_get($aiResult, 'validation.reasons.0', 'ai_failure'));
-            try {
-                \Illuminate\Support\Facades\Cache::add($aiFailureKey, 0, now()->addMinutes(15));
-                $consecutiveAiFailures = (int) \Illuminate\Support\Facades\Cache::increment($aiFailureKey);
-                \Illuminate\Support\Facades\Cache::put($aiFailureKey, $consecutiveAiFailures, now()->addMinutes(15));
-            } catch (\Throwable $cacheException) {
-                // Cache is only a guardrail; if unavailable, prefer the safe
-                // non-escalating first-failure behavior.
-                $consecutiveAiFailures = 1;
+            // Provider exceptions are transient outages. They never escalate,
+            // never open a handoff, never pause the bot, and never count toward
+            // the repeated-failure threshold. Only the retry reply is sent.
+            $isProviderException = $aiFailureCode === 'provider_exception';
+            $consecutiveAiFailures = 0;
+            if (!$isProviderException) {
+                try {
+                    \Illuminate\Support\Facades\Cache::add($aiFailureKey, 0, now()->addMinutes(15));
+                    $consecutiveAiFailures = (int) \Illuminate\Support\Facades\Cache::increment($aiFailureKey);
+                    \Illuminate\Support\Facades\Cache::put($aiFailureKey, $consecutiveAiFailures, now()->addMinutes(15));
+                } catch (\Throwable $cacheException) {
+                    // Cache is only a guardrail; if unavailable, prefer the safe
+                    // non-escalating first-failure behavior.
+                    $consecutiveAiFailures = 1;
+                }
             }
-            $shouldEscalateAiFailure = $consecutiveAiFailures >= 3;
+            $shouldEscalateAiFailure = !$isProviderException && $consecutiveAiFailures >= 3;
 
             Log::error('ProcessAutoReply: AI call failed', [
                 'conversation_id' => $conversation->id,
@@ -4832,6 +4856,14 @@ $aiResponse = $intro
                 (string) $detectedLanguage
             );
         }
+        // Never say an item was added to the order unless the saved checkout
+        // state holds that exact product for this store.
+        $aiResponse = \App\Services\ConfirmationGuard::blockUnsavedItemClaim(
+            (string) $aiResponse,
+            !empty($guardCheckoutState['salla_product_id'])
+                && (int) ($guardCheckoutState['commerce_channel_id'] ?? 0) === (int) ($commerceChannel?->id ?? -1),
+            (string) $detectedLanguage
+        );
         // Block claimed-action hallucinations across ALL conversation states.
         if (\App\Models\FeatureFlag::isEnabled('ai_action_claim_guard', (int) $conversation->business_id)
             && !($sallaChannel && $isOrderSummaryMessage)

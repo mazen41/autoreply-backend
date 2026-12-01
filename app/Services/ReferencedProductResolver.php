@@ -66,6 +66,13 @@ class ReferencedProductResolver
             })
             ->where('id', '<', $message->id)
             ->whereNotNull('metadata')
+            // Only a message that actually carries pending product state may be
+            // the reference point. Otherwise an unrelated AI reply sent after a
+            // numbered list hides the list, and a bare "3" falls through to the LLM.
+            ->where(function ($query): void {
+                $query->whereJsonContainsKey('metadata->pending_product_choices')
+                    ->orWhereJsonContainsKey('metadata->pending_product_confirmation');
+            })
             ->orderByDesc('id')
             ->first();
         $pendingConfirmation = data_get($pendingConfirmationMessage?->metadata, 'pending_product_confirmation');

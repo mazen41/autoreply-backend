@@ -781,7 +781,7 @@ class ProcessAutoReply implements ShouldQueue
         $productsContext = null;
         $msgLower = mb_strtolower($message->content);
         $isSpecificProductQuestion = (bool) preg_match(
-            '/(?:how\s+much|what(?:\'s|\s+is)\s+the\s+price|price\s+of|do\s+you\s+have|is\s+there|available\s+in|كم\s+سعر|بكام|سعر\s+|عندكم|هل\s+يوجد|متوفر)/iu',
+            '/(?:how\s+much|what(?:\'s|\s+is)\s+the\s+price|price\s+of|do\s+you\s+have|is\s+there|available\s+in|\b(?:show|see|view|list)\b.{0,40}\b(?:options?|variants?|sizes?)\b|\b(?:options?|variants?|sizes?)\b.{0,40}\b(?:for|of)\b|كم\s+سعر|بكام|سعر\s+|عندكم|هل\s+يوجد|متوفر|(?:خيارات|مقاسات)\s*(?:ال|ل)?)/iu',
             (string) $message->content
         );
 
@@ -1264,7 +1264,7 @@ class ProcessAutoReply implements ShouldQueue
             // and never silently fall back to "no access". If the call fails we still
             // pass a structured error into the AI context so it can be honest about it
             // instead of hallucinating a generic "I don't have access" line.
-            if ($isProductAggregate || $isSpecificProductQuestion) {
+            if ($isProductAggregate || $isSpecificProductQuestion || $isPlaceOrder) {
                 try {
                     $sallaService = new SallaService();
                     $raw = $sallaService->getProductsForChannel($sallaChannel, ['per_page' => 15, 'page' => 1]);
@@ -1334,6 +1334,7 @@ class ProcessAutoReply implements ShouldQueue
                     if (!empty($item['url'])) $line .= ' — ' . $item['url'];
                     $productLines[] = $line;
                     $choiceMetadata[] = [
+                        'display_number' => count($choiceMetadata) + 1,
                         'id' => $id,
                         'salla_product_id' => $id,
                         'commerce_external_id' => $id,
@@ -1345,6 +1346,8 @@ class ProcessAutoReply implements ShouldQueue
                         'sku' => $item['sku'] ?? null,
                         'available' => (bool) (($item['quantity'] ?? 1) > 0),
                         'stock_quantity' => (int) ($item['quantity'] ?? 0),
+                        'options' => (array) ($item['options'] ?? []),
+                        'url' => $item['url'] ?? null,
                     ];
                 }
                 if ($productLines !== []) {
@@ -1962,6 +1965,20 @@ class ProcessAutoReply implements ShouldQueue
             // Keep one bad field from crashing this reply job while persisting JSON.
             $merged = json_decode(json_encode($merged, JSON_INVALID_UTF8_SUBSTITUTE), true) ?? [];
             $conversation->update(['checkout_state' => $merged]);
+            if ($sallaChannel
+                && ($referenceResolution['match_method'] ?? null) === 'choice_number'
+                && ($referenceResolution['resolution'] ?? null) === 'resolved'
+                && !empty($merged['salla_product_id'])) {
+                Log::info('Salla product choice saved to checkout state', [
+                    'conversation_id' => $conversation->id,
+                    'message_id' => $message->id,
+                    'choice_number' => $merged['product_choice_number'] ?? null,
+                    'product_id' => (string) $merged['salla_product_id'],
+                    'product_name_present' => !empty($merged['product_name']),
+                    'price_present' => is_numeric($merged['product_price'] ?? null),
+                    'option_count' => count((array) ($merged['salla_product_options'] ?? [])),
+                ]);
+            }
         } elseif (!is_null($conversation->checkout_state)) {
             // A confirmation or short follow-up often contains no extractable
             // customer fields. Preserve the existing checkout instead of
@@ -2124,6 +2141,8 @@ class ProcessAutoReply implements ShouldQueue
         // never send an order with an arbitrary size. If exactly one value is
         // in stock it is safe to carry it into the visible confirmation summary.
         $shouldInspectSallaOptions = $isPlaceOrder
+            || $isSallaOrderSummaryRequest
+            || ($referenceResolution['match_method'] ?? null) === 'choice_number'
             || \App\Services\ShopifyOrderIntent::wantsToOrder((string) $message->content)
             || \App\Services\OrderCheckoutService::isExplicitOrderConfirmation((string) $message->content)
             || ($updatedCheckoutState['confirmation_state'] ?? null) === 'selecting_salla_option';
@@ -2155,6 +2174,7 @@ class ProcessAutoReply implements ShouldQueue
                     $commerceChannel,
                     (string) $updatedCheckoutState['salla_product_id']
                 );
+                $updatedCheckoutState['salla_product_options'] = $sallaProductOptions;
                 if ($startsNewSallaOrder) {
                     $updatedCheckoutState['quantity'] = max(1, min(100, (int) ($updatedCheckoutState['quantity'] ?? 1)));
                     unset($updatedCheckoutState['salla_line_items']);
@@ -2728,6 +2748,7 @@ class ProcessAutoReply implements ShouldQueue
                 $name = trim((string) ($product['name'] ?? ''));
                 if ($id === '' || $name === '') continue;
                 $candidate = [
+                    'display_number' => count($choices) + 1,
                     'id' => $id,
                     'salla_product_id' => $id,
                     'commerce_external_id' => $id,
@@ -2739,6 +2760,7 @@ class ProcessAutoReply implements ShouldQueue
                     'sku' => $product['sku'] ?? null,
                     'available' => (bool) ($product['available'] ?? true),
                     'stock_quantity' => (int) ($product['stock_quantity'] ?? $product['quantity'] ?? 0),
+                    'options' => (array) ($product['options'] ?? []),
                 ];
                 $choices[] = $candidate;
                 $price = is_numeric($candidate['price']) ? ' — ' . $candidate['price'] . ' ' . $candidate['currency'] : '';
@@ -2781,6 +2803,7 @@ class ProcessAutoReply implements ShouldQueue
             }
         }
         $realOrderId = $updatedCheckoutState['order_id'] ?? null;
+        $orderCreatedThisTurn = false;
 
         // Ignore legacy internal/fake order IDs left by earlier checkout runs.
         if ($realOrderId && (str_starts_with($realOrderId, 'ORD-') || ($updatedCheckoutState['external_source'] ?? '') === 'internal')) {
@@ -3223,6 +3246,7 @@ class ProcessAutoReply implements ShouldQueue
                             ? $productName . ' — ' . $productPrice . ' ' . ($product['currency'] ?? 'SAR')
                             : $productName) . ($optionText !== '' ? ' (' . $optionText . ')' : '');
                         $availableCandidates[] = [
+                            'display_number' => count($availableCandidates) + 1,
                             'id' => $externalId,
                             'salla_product_id' => $externalId,
                             'commerce_external_id' => $externalId,
@@ -3235,6 +3259,7 @@ class ProcessAutoReply implements ShouldQueue
                             'available' => (bool) ($product['available'] ?? true),
                             'stock_quantity' => (int) ($product['stock'] ?? $product['stock_quantity'] ?? 0),
                             'image' => $product['image_url'] ?? null,
+                            'options' => (array) ($product['options'] ?? []),
                         ];
                     }
                     $reply = $detectedLanguage === 'arabic'
@@ -4455,6 +4480,7 @@ $aiResponse = $intro
                 } elseif ($orderData && !empty($orderData['order_id'])) {
                     // ✅ SUCCESS — override the AI reply with the real order confirmation
                     $realOrderId  = $orderData['order_id'];
+                    $orderCreatedThisTurn = true;
                     $realOrderNumber = $orderData['order_number'] ?? $realOrderId;
                     $customerName = $orderInput['full_name'] ?? '';
                     $productName  = $orderInput['product_name'] ?? '';
@@ -4799,6 +4825,13 @@ $aiResponse = $intro
             !empty($checkoutState['confirmation_summary_sent_at']),
             (string) $detectedLanguage
         );
+        if ($sallaChannel) {
+            $aiResponse = \App\Services\ConfirmationGuard::blockUngroundedOrderProgressClaim(
+                (string) $aiResponse,
+                $orderCreatedThisTurn,
+                (string) $detectedLanguage
+            );
+        }
         // Block claimed-action hallucinations across ALL conversation states.
         if (\App\Models\FeatureFlag::isEnabled('ai_action_claim_guard', (int) $conversation->business_id)
             && !($sallaChannel && $isOrderSummaryMessage)
@@ -6174,9 +6207,14 @@ $aiResponse = $intro
                 $choices[] = ($index + 1) . '. ' . trim((string) ($value['name'] ?? ''));
             }
             $optionName = trim((string) ($optionPrompt['name'] ?? 'الخيار'));
+            $selectedProductName = trim((string) ($checkoutState['product_name'] ?? ''));
+            $selectedProductPrice = $checkoutState['product_price'] ?? null;
+            $productDescription = $selectedProductName !== ''
+                ? $selectedProductName . (is_numeric($selectedProductPrice) ? ' (' . $selectedProductPrice . ' ' . ($checkoutState['product_currency'] ?? 'SAR') . ')' : '')
+                : '';
             $reply = $detectedLanguage === 'arabic'
-                ? 'اختر ' . $optionName . ' المناسب لك، واكتب رقم الاختيار أو اسمه:' . "\n" . implode("\n", $choices)
-                : 'Which ' . $optionName . ' would you like? Reply with its number or exact name:' . "\n" . implode("\n", $choices);
+                ? ($productDescription !== '' ? 'للمنتج ' . $productDescription . '، اختر ' : 'اختر ') . $optionName . ' المناسب لك، واكتب رقم الاختيار أو اسمه:' . "\n" . implode("\n", $choices)
+                : ($productDescription !== '' ? 'For ' . $productDescription . ', which ' : 'Which ') . $optionName . ' would you like? Reply with its number or exact name:' . "\n" . implode("\n", $choices);
             $checkoutState['confirmation_state'] = 'selecting_salla_option';
             unset(
                 $checkoutState['confirmation_summary_message_id'],
@@ -6257,6 +6295,14 @@ $aiResponse = $intro
             $checkoutState['confirmation_summary_sent_at']
         );
         $conversation->update(['checkout_state' => $checkoutState]);
+        Log::info('Salla checkout summary reading persisted product', [
+            'conversation_id' => $conversation->id,
+            'product_id' => (string) $checkoutState['salla_product_id'],
+            'product_name_present' => $summaryProductName !== '',
+            'price_present' => is_numeric($summaryPrice),
+            'option_count' => count((array) ($checkoutState['salla_product_options'] ?? [])),
+            'selected_option_count' => count((array) ($checkoutState['salla_options'] ?? [])),
+        ]);
         $summary = $this->buildOrderConfirmationSummary($checkoutState, $commerceChannel);
         $summaryMessage = Message::create([
             'conversation_id' => $conversation->id,
@@ -6297,6 +6343,17 @@ $aiResponse = $intro
             ?? $checkoutState['commerce_external_id'] ?? ''));
         $productName = trim((string) ($checkoutState['product_name'] ?? ''));
         $productPrice = $checkoutState['salla_variant_price'] ?? $checkoutState['product_price'] ?? null;
+        Log::info('Salla confirmation reading persisted checkout state', [
+            'conversation_id' => $conversation->id,
+            'product_id_present' => $productId !== '',
+            'product_name_present' => $productName !== '',
+            'price_present' => is_numeric($productPrice),
+            'option_count' => count((array) ($checkoutState['salla_product_options'] ?? [])),
+            'selected_option_count' => count((array) ($checkoutState['salla_options'] ?? [])),
+            'customer_name_present' => !empty($checkoutState['full_name'] ?? $checkoutState['customer_name'] ?? null),
+            'phone_present' => !empty($checkoutState['phone'] ?? $checkoutState['customer_phone'] ?? null),
+            'address_present' => !empty($checkoutState['address'] ?? $checkoutState['customer_address'] ?? null),
+        ]);
         if ($productId === '' || $productName === ''
             || in_array(mb_strtolower($productName), ['unknown', 'selected product', 'product'], true)
             || !is_numeric($productPrice)) {

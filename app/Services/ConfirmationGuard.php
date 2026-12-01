@@ -125,4 +125,31 @@ class ConfirmationGuard
 
         return $reply;
     }
+
+    /** Block order-progress promises unless this turn created a real order. */
+    public static function blockUngroundedOrderProgressClaim(string $reply, bool $orderCreatedThisTurn, string $language = 'other'): string
+    {
+        if ($orderCreatedThisTurn) {
+            return $reply;
+        }
+
+        $claimsProgress = preg_match(
+            "~\\b(?:finali[sz]e|process|submit|complete)\\s+(?:your|the)\\s+order\\b|"
+            . "\\bwe(?:'ll|\\s+will)\\s+keep\\s+you\\s+updated\\b|"
+            . "\\bi(?:'ll|\\s+will)\\s+keep\\s+you\\s+updated\\b|"
+            . "\\bwe(?:'ll|\\s+will)\\s+(?:contact|update)\\s+you\\s+(?:shortly|soon|once)\\b|"
+            . "(?:سنوافيك|سنبقيك|راح\\s+نوافيك|هنبقيك|هنتابع\\s+معاك).{0,30}(?:الطلب|طلبك|المستجدات|التفاصيل)|"
+            . "(?:جار[ٍي]?|يتم)\\s*(?:تجهيز|معالجة|إتمام|انهاء|إنهاء)\\s*(?:ال)?طلبك~iu",
+            $reply
+        ) === 1;
+
+        if (!$claimsProgress) {
+            return $reply;
+        }
+
+        \Illuminate\Support\Facades\Log::warning('ConfirmationGuard: blocked ungrounded order progress promise');
+        return $language === 'arabic'
+            ? 'لم يتم إرسال الطلب بعد. أقدر أساعدك في إكماله؛ راجع ملخص الطلب وأرسل «تأكيد الطلب» عندما تكون جاهزًا.'
+            : 'Your order has not been submitted yet. Please review the order summary and reply “confirm order” when you are ready.';
+    }
 }

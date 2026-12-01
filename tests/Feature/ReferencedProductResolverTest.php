@@ -10,6 +10,7 @@ use App\Models\Product;
 use App\Models\ProductMessageMap;
 use App\Models\User;
 use App\Services\ReferencedProductResolver;
+use App\Services\OrderCheckoutService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -283,6 +284,56 @@ class ReferencedProductResolverTest extends TestCase
         $this->assertSame('liquid-sku', $result['product']['commerce_external_id']);
         $this->assertNotSame('decoy-sku', $result['product']['commerce_external_id']);
         $this->assertSame('place_order', $resolver->intentFor('1', $result));
+    }
+
+    public function test_numbered_choice_and_salla_product_url_persist_product_and_options(): void
+    {
+        $f = $this->setupCommerce();
+        $options = [['name' => 'Size', 'values' => [['name' => 'M'], ['name' => 'L']]]];
+        Product::create([
+            'business_id' => $f['business']->id,
+            'commerce_channel_id' => $f['store']->id,
+            'commerce_external_id' => '1295741466',
+            'name' => 'بنطلون',
+            'price' => 74,
+            'stock_quantity' => 5,
+            'is_active' => true,
+            'metadata' => ['options' => $options, 'currency' => 'SAR'],
+        ]);
+        Message::create([
+            'conversation_id' => $f['conversation']->id,
+            'content' => "1. First\n2. بنطلون\n3. Third",
+            'direction' => 'outbound',
+            'status' => 'sent',
+            'is_ai' => false,
+            'source' => 'salla_product_catalog_list',
+            'metadata' => ['pending_product_choices' => [
+                ['display_number' => 1, 'commerce_external_id' => 'first', 'name' => 'First', 'price' => 1],
+                ['display_number' => 2, 'commerce_external_id' => '1295741466', 'salla_product_id' => '1295741466', 'commerce_channel_id' => $f['store']->id, 'name' => 'بنطلون', 'price' => 74, 'currency' => 'SAR', 'options' => $options],
+                ['display_number' => 3, 'commerce_external_id' => 'third', 'name' => 'Third', 'price' => 3],
+            ], 'pending_product_choice_intent' => 'question'],
+        ]);
+
+        $resolver = app(ReferencedProductResolver::class);
+        $choice = $resolver->resolve($this->inbound($f['conversation'], '2'), $f['conversation'], $f['store']);
+        $state = app(OrderCheckoutService::class)->extractAndMergeState($f['conversation'], '2', $choice['product']);
+        $f['conversation']->update(['checkout_state' => $state]);
+
+        $this->assertSame('1295741466', $state['salla_product_id']);
+        $this->assertSame('بنطلون', $state['product_name']);
+        $this->assertSame(74.0, (float) $state['product_price']);
+        $this->assertSame($options, $state['salla_product_options']);
+        $this->assertSame(2, $state['product_choice_number']);
+
+        $linked = $resolver->resolve(
+            $this->inbound($f['conversation'], 'I want this https://demostore.salla.sa/dev-i0oq4mtdi6izeiv7/بنطلون/p1295741466'),
+            $f['conversation'],
+            $f['store']
+        );
+        $this->assertSame('resolved', $linked['resolution']);
+        $this->assertSame('salla_product_url', $linked['match_method']);
+        $this->assertSame('1295741466', $linked['product']['commerce_external_id']);
+        $this->assertSame($options, $linked['product']['options']);
     }
 
     public function test_out_of_range_digit_reclarifies_instead_of_guessing(): void

@@ -100,12 +100,70 @@ class ReferencedProductResolver
         // block only fires when the content is nothing but a bare number.
         $pendingChoices = data_get($pendingConfirmationMessage?->metadata, 'pending_product_choices');
         $pendingChoiceIntent = data_get($pendingConfirmationMessage?->metadata, 'pending_product_choice_intent', 'place_order');
+        // Product links sent by our own Salla catalog list contain the numeric
+        // product ID as the final `p{id}` path segment. Resolve only inside the
+        // active business/store scope, preferring the exact list map we sent.
+        if ($eligibleConnection->type === 'salla'
+            && preg_match('~https?://(?:[a-z0-9-]+\\.)*salla\\.sa/[^\\s?#]*?/p([0-9]+)(?:[/?#\\s]|$)~iu', $content, $urlProductMatch)) {
+            $externalId = (string) $urlProductMatch[1];
+            $listedChoice = collect(is_array($pendingChoices) ? $pendingChoices : [])
+                ->first(fn ($choice) => is_array($choice)
+                    && (string) ($choice['salla_product_id'] ?? $choice['commerce_external_id'] ?? $choice['id'] ?? '') === $externalId);
+            if (is_array($listedChoice)) {
+                $base['resolution'] = 'resolved';
+                $base['match_method'] = 'salla_product_url';
+                $base['product'] = $listedChoice;
+                $base['is_pointer'] = true;
+                return $base;
+            }
+
+            $catalogProduct = Product::query()
+                ->where('business_id', $conversation->business_id)
+                ->where('commerce_channel_id', $eligibleConnection->id)
+                ->where('commerce_external_id', $externalId)
+                ->where('is_active', true)
+                ->first();
+            if ($catalogProduct) {
+                $productMetadata = (array) ($catalogProduct->metadata ?? []);
+                $base['resolution'] = 'resolved';
+                $base['match_method'] = 'salla_product_url';
+                $base['product'] = [
+                    'id' => $externalId,
+                    'salla_product_id' => $externalId,
+                    'commerce_external_id' => $externalId,
+                    'commerce_channel_id' => (int) $eligibleConnection->id,
+                    'provider' => 'salla',
+                    'name' => (string) $catalogProduct->name,
+                    'price' => is_numeric($catalogProduct->price) ? (float) $catalogProduct->price : null,
+                    'currency' => (string) ($productMetadata['currency'] ?? 'SAR'),
+                    'sku' => $catalogProduct->sku,
+                    'available' => (int) $catalogProduct->stock_quantity > 0,
+                    'stock_quantity' => (int) $catalogProduct->stock_quantity,
+                    'options' => (array) ($productMetadata['options'] ?? []),
+                ];
+                $base['is_pointer'] = true;
+                return $base;
+            }
+
+            $catalogMap = (clone $query)
+                ->where('commerce_external_id', $externalId)
+                ->latest('id')
+                ->first();
+            if ($catalogMap && $this->mapIsResolvable($catalogMap)) {
+                $base['resolution'] = 'resolved';
+                $base['match_method'] = 'salla_product_url';
+                $base['product'] = $this->toProduct($catalogMap);
+                $base['is_pointer'] = true;
+                return $base;
+            }
+        }
         if (is_array($pendingChoices) && $pendingChoices !== [] && ($digit = $this->extractBareDigit($content)) !== null) {
-            $index = $digit - 1;
-            if (isset($pendingChoices[$index]) && is_array($pendingChoices[$index])) {
+            $selectedChoice = collect($pendingChoices)->first(fn ($choice, $index) => is_array($choice)
+                && (int) ($choice['display_number'] ?? ($index + 1)) === $digit);
+            if (is_array($selectedChoice)) {
                 $base['resolution'] = 'resolved';
                 $base['match_method'] = 'choice_number';
-                $base['product'] = $pendingChoices[$index];
+                $base['product'] = $selectedChoice;
                 $base['is_pointer'] = true;
                 $base['choice_intent'] = $pendingChoiceIntent === 'question' ? 'question' : 'place_order';
                 return $base;
@@ -276,7 +334,7 @@ if ($referenceId !== null && $referenceId !== '') {
         }
 
         $hasDirectReference = in_array($resolution['match_method'] ?? 'none', [
-            'quote', 'thread', 'choice_number', 'catalog_name', 'catalog_sku', 'catalog_alias_price',
+            'quote', 'thread', 'choice_number', 'catalog_name', 'catalog_sku', 'catalog_alias_price', 'salla_product_url',
         ], true);
         if (empty($resolution['is_pointer']) && !$hasDirectReference) {
             return null;
@@ -510,6 +568,7 @@ if ($referenceId !== null && $referenceId !== '') {
                 'available' => (int) $product->stock_quantity > 0,
                 'stock_quantity' => (int) $product->stock_quantity,
                 'image' => $metadata['image_url'] ?? null,
+                'options' => (array) ($metadata['options'] ?? []),
             ];
         };
 

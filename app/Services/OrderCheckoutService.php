@@ -631,6 +631,8 @@ class OrderCheckoutService
             'product_name'     => $referencedProduct['name']             ?? ($existingState['product_name']     ?? null),
             'product_price'    => $referencedProduct['price']            ?? ($existingState['product_price']    ?? null),
             'product_currency' => $referencedProduct['currency']         ?? ($existingState['product_currency'] ?? null),
+            'salla_product_options' => $referencedProduct['options'] ?? ($existingState['salla_product_options'] ?? null),
+            'product_choice_number' => $referencedProduct['display_number'] ?? ($existingState['product_choice_number'] ?? null),
             'quantity'         => $extractedQuantity                    ?? ($existingState['quantity'] ?? null),
             'full_name'        => $extractedName                     ?? $existingName,
             'phone'            => $extractedPhone                    ?? $existingPhone,

@@ -49,6 +49,26 @@ class ConfirmationGuardTest extends TestCase
         );
     }
 
+    public function test_order_progress_promises_are_blocked_until_creation_succeeds(): void
+    {
+        foreach ([
+            "I'll finalize your order and we'll keep you updated.",
+            'We will process your order shortly.',
+        ] as $reply) {
+            $this->assertStringContainsString(
+                'not been submitted',
+                ConfirmationGuard::blockUngroundedOrderProgressClaim($reply, false, 'english')
+            );
+        }
+    }
+
+    public function test_order_progress_promise_is_allowed_after_creation_succeeds(): void
+    {
+        $reply = "We'll keep you updated.";
+
+        $this->assertSame($reply, ConfirmationGuard::blockUngroundedOrderProgressClaim($reply, true, 'english'));
+    }
+
     public function test_matching_successful_action_allows_a_non_order_claim(): void
     {
         $reply = 'Your appointment has been confirmed.';

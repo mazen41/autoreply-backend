@@ -547,6 +547,7 @@ ROLE;
             $p .= "CHECKOUT FIELD COLLECTION STATE\n";
             $p .= "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n";
             $p .= "CURRENT MESSAGE TAKES PRIORITY OVER SAVED CHECKOUT STATE. An active checkout is context, not an instruction to continue checkout on every turn. If the customer's latest message is only a greeting, a product/catalog question, or another unrelated question, answer that message naturally and do not ask for checkout fields or repeat an order-status warning. Continue collecting fields only when the latest message expresses purchase intent, confirms the order, or provides checkout details. Never infer place_order intent from a saved product or missing-field list alone.\n\n";
+            $p .= "ORDER ACTION TRUTH RULE: Unless the application explicitly provides a real order ID for an order created in this turn, do not say or imply that an order is being finalized, processed, submitted, confirmed, or that the customer will be kept updated about it. Never use phrases like 'finalize your order' or 'we'll keep you updated' before Salla confirms creation. State only the actual next step (missing details, review summary, or explicit confirmation).\n\n";
             $requiredLabels = [
                 'full_name' => 'Full Name',
                 'phone' => 'Phone Number',

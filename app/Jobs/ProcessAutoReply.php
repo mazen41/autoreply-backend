@@ -6077,13 +6077,6 @@ $aiResponse = $intro
                 $freshState['confirmation_summary_sent_at']
             );
             $conversation->update(['checkout_state' => $freshState]);
-            $conversation->update([
-                'requires_human' => false,
-                'status' => 'open',
-                'ai_enabled' => true,
-                'escalated_at' => null,
-                'escalation_reason' => null,
-            ]);
             $labels = $detectedLanguage === 'arabic' ? [
                 'street_number' => 'رقم الشارع', 'building_number' => 'رقم المبنى',
                 'postal_code' => 'الرمز البريدي', 'email' => 'البريد الإلكتروني',
@@ -6139,14 +6132,40 @@ $aiResponse = $intro
             return true;
         }
 
-        $customerOrderNumber = trim((string) ($orderData['order_number'] ?? $orderId));
+        $customerOrderNumber = trim((string) ($orderData['order_number'] ?? ''));
+        if ($customerOrderNumber === '') {
+            // Salla accepted the order but gave no customer-facing number. The
+            // internal order ID is never shown as the order number. Record the
+            // order so it cannot be created twice, and let the team confirm it.
+            $conversation->update([
+                'checkout_state' => [
+                    'status' => 'completed',
+                    'order_id' => $orderId,
+                    'order_number' => null,
+                    'confirmation_state' => 'order_placed',
+                    'order_fingerprint' => $this->orderFingerprint($orderInput),
+                    'order_product_id' => (string) ($orderInput['commerce_external_id'] ?? $orderInput['salla_product_id'] ?? ''),
+                    'order_connection_id' => (string) $commerceChannel->id,
+                ],
+                'requires_human' => true,
+                'status' => 'pending_human',
+                'escalated_at' => now(),
+                'escalation_reason' => 'commerce_order_number_missing',
+            ]);
+            app(\App\Services\HandoffTaskService::class)->openForConversation($conversation, 'commerce_order_number_missing', 'high');
+            $reply = $detectedLanguage === 'arabic'
+                ? 'استلم المتجر طلبك، لكن لم أتمكن من الحصول على رقم الطلب بعد. سيؤكد أحد أعضاء الفريق الطلب معك قريبًا، ولن يتم إنشاء طلب آخر.'
+                : 'The store received your order, but I could not get its order number yet. A team member will confirm it with you shortly, and no second order will be created.';
+            $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'commerce_order_number_missing');
+            return true;
+        }
         $productName = trim((string) ($orderInput['product_name'] ?? ''));
         $customerName = trim((string) ($orderInput['full_name'] ?? ''));
         $reply = $detectedLanguage === 'arabic'
-            ? "✅ تم تأكيد طلبك بنجاح!" . ($customerName !== '' ? " شكرًا {$customerName}" : '') . "\n"
-                . ($productName !== '' ? "المنتج: {$productName}\n" : '') . "رقم الطلب: #{$customerOrderNumber}\nسيتم التواصل معك قريبًا لتأكيد التفاصيل 🚀"
+            ? '✅ تم تأكيد طلبك بنجاح!' . ($customerName !== '' ? " شكرًا لك، {$customerName}" : '') . "\n"
+                . ($productName !== '' ? "المنتج: {$productName}\n" : '') . "رقم الطلب: #{$customerOrderNumber}\nسنتواصل معك قريبًا لتأكيد التفاصيل 🚀"
             : "✅ Your order has been placed successfully!" . ($customerName !== '' ? " Thank you, {$customerName}" : '') . "\n"
-                . ($productName !== '' ? "Product: {$productName}\n" : '') . "Order #: {$customerOrderNumber}\nWe'll contact you shortly to confirm the details ðŸš€";
+                . ($productName !== '' ? "Product: {$productName}\n" : '') . "Order #: {$customerOrderNumber}\nWe'll contact you shortly to confirm the details 🚀";
 
         // Do not retain the held checkout's old product option selections once
         // the store has confirmed order creation.
@@ -6159,14 +6178,9 @@ $aiResponse = $intro
                 'order_product_id' => (string) ($orderInput['commerce_external_id'] ?? $orderInput['salla_product_id'] ?? ''),
                 'order_connection_id' => (string) $commerceChannel->id,
             ];
-        $conversation->update([
-            'checkout_state' => $completedState,
-            'requires_human' => false,
-            'status' => 'open',
-            'ai_enabled' => true,
-            'escalated_at' => null,
-            'escalation_reason' => null,
-        ]);
+        // Only the checkout state changes here. Escalation fields are left as they are,
+        // so this path cannot clear a human hand-off that was set for another reason.
+        $conversation->update(['checkout_state' => $completedState]);
         HandoffTask::where('conversation_id', $conversation->id)
             ->where('status', 'open')
             ->update(['status' => 'resolved', 'resolved_at' => now()]);
@@ -6275,7 +6289,9 @@ $aiResponse = $intro
                 array_diff((array) ($fieldStatus['missing_fields'] ?? []), ['geo_coordinates'])
             )));
             if ($missing === []) {
-                return false;
+                // Only unlabelled or geocoding gaps remain. Ask deterministically
+                // instead of handing the turn to the model.
+                $missing = [$detectedLanguage === 'arabic' ? 'تفاصيل التوصيل' : 'the remaining delivery details'];
             }
             $checkoutState['confirmation_state'] = 'collecting_info';
             unset(
@@ -6306,16 +6322,16 @@ $aiResponse = $intro
                 'product_name_present' => $summaryProductName !== '' && !in_array(mb_strtolower($summaryProductName), ['unknown', 'selected product', 'product'], true),
                 'price_present' => is_numeric($summaryPrice),
             ]);
-            $conversation->update([
-                'requires_human' => true,
-                'status' => 'pending_human',
-                'escalated_at' => now(),
-                'escalation_reason' => 'salla_product_details_unavailable',
-            ]);
-            app(\App\Services\HandoffTaskService::class)->openForConversation($conversation, 'salla_product_details_unavailable');
+            // The unverified product is dropped so the customer selects it again.
+            // This is a clarification, not a hand-off.
+            foreach (['salla_product_id', 'commerce_external_id', 'commerce_channel_id', 'product_name', 'product_price', 'product_currency', 'salla_product_options', 'product_choice_number', 'salla_variant_price'] as $staleKey) {
+                unset($checkoutState[$staleKey]);
+            }
+            $checkoutState['confirmation_state'] = 'selecting_product';
+            $conversation->update(['checkout_state' => $checkoutState]);
             $reply = $detectedLanguage === 'arabic'
-                ? 'تعذر تحميل اسم المنتج وسعره من متجر سلة، لذلك لم أعرض ملخصًا ناقصًا ولم أرسل الطلب. سيتحقق فريق المتجر من المنتج والسعر.'
-                : 'I could not load the selected product name and price from Salla, so I did not show an incomplete summary or submit the order. The store team will verify the product and price.';
+                ? 'تعذر تحميل اسم المنتج وسعره من سلة حاليًا. أرسل اسم المنتج أو صورته أو رابطه مرة أخرى حتى أختاره لك.'
+                : "I could not load that product's name and price from the store yet. Please send its name, photo, or link again so I can select it.";
             $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_product_details_unavailable');
             return true;
         }
@@ -6441,6 +6457,9 @@ $aiResponse = $intro
                 static fn ($field) => $labels[$field] ?? null,
                 array_diff((array) ($fieldStatus['missing_fields'] ?? []), ['geo_coordinates'])
             )));
+            if ($missing === []) {
+                $missing = [$detectedLanguage === 'arabic' ? 'تفاصيل التوصيل' : 'the remaining delivery details'];
+            }
             $reply = $detectedLanguage === 'arabic'
                 ? 'لم يتم إرسال الطلب بعد. أرسل البيانات الناقصة في رسالة واحدة: ' . implode('، ', $missing) . '.'
                 : 'Your order has not been submitted yet. Please send the missing details together in one message: ' . implode(', ', $missing) . '.';
@@ -6791,7 +6810,7 @@ $aiResponse = $intro
                     // The provider's immutable API ID is the canonical order
                     // identity. reference_id is the merchant-facing number.
                     $externalOrderId = (string)($sallaRes['data']['id'] ?? $sallaRes['id'] ?? $sallaRes['data']['reference_id'] ?? null);
-                    $externalOrderNumber = (string) ($sallaRes['data']['reference_id'] ?? $externalOrderId);
+                    $externalOrderNumber = (string) ($sallaRes['data']['reference_id'] ?? '');
                     if ($externalOrderId) {
                         $externalSource = 'salla';
                         Log::info('ProcessAutoReply: Salla order created successfully via API', [
@@ -6815,7 +6834,7 @@ $aiResponse = $intro
                     $reconciledAttempt = $attempt->fresh();
                     if ($reconciledAttempt?->status === 'completed' && $reconciledAttempt->external_order_id) {
                         $externalOrderId = (string) $reconciledAttempt->external_order_id;
-                        $externalOrderNumber = (string) ($reconciledAttempt->order_number ?: $externalOrderId);
+                        $externalOrderNumber = (string) ($reconciledAttempt->order_number ?: '');
                         $externalSource = 'salla';
                         Log::info('ProcessAutoReply: Salla webhook reconciled order after submission exception', [
                             'conversation_id' => $conversation->id,
@@ -7163,7 +7182,7 @@ $aiResponse = $intro
             $attempt->update([
                 'status' => 'completed',
                 'external_order_id' => $externalOrderId,
-                'order_number' => $externalOrderNumber ?: $externalOrderId,
+                'order_number' => $externalOrderNumber ?: null,
             ]);
 
             $checkoutLineItems = is_array($checkoutState['salla_line_items'] ?? null) ? $checkoutState['salla_line_items'] : [];
@@ -7187,7 +7206,7 @@ $aiResponse = $intro
             $orderData  = [
                 'id'              => $externalOrderId,
                 'order_id'        => $externalOrderId,
-                'order_number'    => $externalOrderNumber ?: $externalOrderId,
+                'order_number'    => $externalOrderNumber ?: null,
                 'external_source' => $externalSource,
                 'total'           => $orderTotal,
                 'status'          => 'completed',
@@ -7473,8 +7492,7 @@ $aiResponse = $intro
             ->where('id', '<', $incoming->id)
             ->where(function ($q) {
                 $q->where('direction', 'inbound')
-                    ->orWhere(fn ($r) => $r->where('direction', 'outbound')
-                        ->where(fn ($s) => $s->whereNull('source')->orWhere('source', '!=', 'ai')));
+                    ->orWhere(fn ($r) => $r->where('direction', 'outbound')->where('status', 'manual'));
             })
             ->exists();
         if ($shouldLogValidation) Log::info('ProcessAutoReply: order summary validation result', [

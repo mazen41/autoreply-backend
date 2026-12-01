@@ -1671,7 +1671,7 @@ class SallaService
                 'returned_ship_to_field_names' => array_keys((array) data_get($res, 'data.ship_to', [])),
             ]);
 
-            $orderId = (string)($res['data']['reference_id'] ?? $res['data']['id'] ?? $res['id'] ?? null);
+            $orderId = (string)($res['data']['id'] ?? $res['id'] ?? $res['data']['reference_id'] ?? null);
             if ($orderId) {
                 Log::info('SALLA_ORDER_CREATE_SUCCESS', [
                     'channel_id' => $channel->id,

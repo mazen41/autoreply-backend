@@ -2292,6 +2292,136 @@ class SallaService
         ];
     }
 
+    /**
+     * Resolve the order status to show the customer. Salla leaves a freshly
+     * placed cash-on-delivery order in the "payment_pending" status until a
+     * human updates it -- that status slug is accurate (nobody has paid
+     * yet) but the store's label for it (e.g. "بإنتظار الدفع" / "awaiting
+     * payment") reads to a COD customer as if they owe money online right
+     * now, when in fact payment is only ever collected on delivery. Flag
+     * that one specific case so the caller can add a clarifying note; every
+     * other status keeps the store's own (possibly customized) label
+     * completely untouched.
+     *
+     * @return array{name: string, slug: ?string, is_cod_awaiting_delivery: bool}
+     */
+    public function resolveOrderStatusForCustomer(array $order): array
+    {
+        $statusField = $order['status'] ?? null;
+        $name = is_array($statusField)
+            ? ($statusField['name'] ?? 'Unknown')
+            : (is_string($statusField) && $statusField !== '' ? $statusField : 'Unknown');
+        $slug = is_array($statusField) ? ($statusField['slug'] ?? null) : null;
+
+        $paymentMethod = strtolower(trim((string) ($order['payment_method'] ?? '')));
+        $isCod = in_array($paymentMethod, ['cod', 'cash_on_delivery'], true);
+        $isCodAwaitingDelivery = $isCod && $slug === 'payment_pending';
+
+        return [
+            'name' => $name,
+            'slug' => $slug,
+            'is_cod_awaiting_delivery' => $isCodAwaitingDelivery,
+        ];
+    }
+
+    /**
+     * Fetch the shipment record (tracking number, courier, state) for an
+     * order, if one exists yet. Returns null when there is no shipment,
+     * the store hasn't granted the shipping.read scope, or the call fails
+     * for any other reason -- callers must treat null as "not shipped
+     * yet", never surface it to the customer as an error.
+     */
+    public function getShipmentForOrder(Channel $channel, int|string $orderId): ?array
+    {
+        try {
+            $response = $this->apiCallForChannel($channel, 'GET', '/shipments', [
+                'order_id' => $orderId,
+                'per_page' => 1,
+            ]);
+            $shipments = $response['data'] ?? [];
+            if (isset($shipments['id'])) {
+                $shipments = [$shipments];
+            }
+            $shipment = $shipments[0] ?? null;
+            return is_array($shipment) ? $shipment : null;
+        } catch (\Exception $e) {
+            Log::warning('SallaService: shipment lookup failed', [
+                'channel_id' => $channel->id,
+                'exception_type' => get_class($e),
+            ]);
+            return null;
+        }
+    }
+
+    /**
+     * Fetch the full order detail. The list endpoint used for lookup-by-
+     * phone/reference does not include shipping_status, delivery_method or
+     * cod -- only GET /orders/{id} does.
+     */
+    public function getOrderDetailForChannel(Channel $channel, int|string $orderId): ?array
+    {
+        try {
+            $response = $this->apiCallForChannel($channel, 'GET', "/orders/{$orderId}", []);
+            $data = $response['data'] ?? null;
+            return is_array($data) ? $data : null;
+        } catch (\Exception $e) {
+            Log::warning('SallaService: order detail lookup failed', [
+                'channel_id' => $channel->id,
+                'exception_type' => get_class($e),
+            ]);
+            return null;
+        }
+    }
+
+    /**
+     * Build a customer-facing shipping description: tracking number +
+     * courier + shipment state when a shipment has actually been created,
+     * the store's own shipping_status when a shipment record doesn't exist
+     * yet but the order detail has one, or an explicit "not shipped yet"
+     * when neither is available. Never silently reports "shipped" without
+     * evidence.
+     *
+     * @return array{shipped: bool, text: string, tracking_number?: string, courier?: string, state?: string}
+     */
+    public function describeShippingForCustomer(Channel $channel, array $order, string $language = 'english'): array
+    {
+        $isArabic = $language === 'arabic';
+        $notShippedYet = $isArabic ? 'لم يتم شحن الطلب بعد' : 'Not shipped yet';
+
+        $orderId = $order['id'] ?? null;
+        if (!$orderId) {
+            return ['shipped' => false, 'text' => $notShippedYet];
+        }
+
+        $shipment = $this->getShipmentForOrder($channel, $orderId);
+        if ($shipment) {
+            $tracking = trim((string) ($shipment['tracking_number'] ?? ''));
+            $courier  = trim((string) ($shipment['courier_name'] ?? ''));
+            $state    = trim((string) ($shipment['status'] ?? ''));
+            if ($tracking !== '' && $tracking !== '0') {
+                $text = $isArabic
+                    ? "تم الشحن عبر {$courier} — رقم التتبع: {$tracking}" . ($state !== '' ? " (الحالة: {$state})" : '')
+                    : "Shipped via {$courier} — tracking #{$tracking}" . ($state !== '' ? " (status: {$state})" : '');
+                return ['shipped' => true, 'text' => $text, 'tracking_number' => $tracking, 'courier' => $courier, 'state' => $state];
+            }
+        }
+
+        $detail = $this->getOrderDetailForChannel($channel, $orderId);
+        $shippingStatus = $detail['shipping_status'] ?? null;
+        $shippedLabels = [
+            'shipped'          => ['ar' => 'تم شحن الطلب', 'en' => 'Shipped'],
+            'delivering'       => ['ar' => 'الطلب في الطريق إليك', 'en' => 'Out for delivery'],
+            'out_for_delivery' => ['ar' => 'الطلب في الطريق إليك', 'en' => 'Out for delivery'],
+            'delivered'        => ['ar' => 'تم تسليم الطلب', 'en' => 'Delivered'],
+        ];
+        if ($shippingStatus && isset($shippedLabels[$shippingStatus])) {
+            $text = $shippedLabels[$shippingStatus][$isArabic ? 'ar' : 'en'];
+            return ['shipped' => true, 'text' => $text, 'state' => $shippingStatus];
+        }
+
+        return ['shipped' => false, 'text' => $notShippedYet];
+    }
+
     public function formatOrderForAI(array $order): string
     {
         $orderNumber      = $order['reference_id'] ?? $order['id'] ?? 'N/A';

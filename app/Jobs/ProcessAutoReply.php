@@ -1475,6 +1475,17 @@ class ProcessAutoReply implements ShouldQueue
                         }
                     }
 
+                    // Remember a phone the customer already verified earlier
+                    // in this conversation, so a later "where's my order?"
+                    // doesn't force them to retype it (WhatsApp doesn't need
+                    // this -- the sender's phone is already known every turn).
+                    if (!$orderNumberMatch && !$phoneMatch) {
+                        $rememberedStatusPhone = trim((string) ($checkoutState['verified_order_status_phone'] ?? ''));
+                        if ($rememberedStatusPhone !== '') {
+                            $phoneMatch = $rememberedStatusPhone;
+                        }
+                    }
+
                     if ($orderNumberMatch || $phoneMatch) {
                         try {
                             $sallaService = new SallaService();
@@ -1697,23 +1708,46 @@ class ProcessAutoReply implements ShouldQueue
         // checks order ownership; answer directly so provider outages cannot
         // turn a successful lookup into a generic AI failure.
         if ($isOrderStatus && $sallaChannel) {
-            $order = $sallaContext ? $this->parseSallaContext($sallaContext) : [];
-            $reference = trim((string) ($order['order_number'] ?? ''));
-            $status = trim((string) ($order['status'] ?? ''));
-            $total = trim((string) ($order['total'] ?? ''));
-            $currency = trim((string) ($order['currency'] ?? 'SAR'));
-            $shipping = trim((string) ($order['shipping_status'] ?? ''));
+            // Use the raw Salla order array fetched above (by order number or
+            // phone) for status/shipping, instead of the lossy string->array
+            // round-trip through formatOrderForAI()/parseSallaContext(): that
+            // round-trip drops the status slug and payment method needed to
+            // tell a COD order's normal "awaiting payment" status apart from
+            // one that actually needs payment, and never carried shipping /
+            // tracking data at all (the list endpoint it reads from has no
+            // "shipping" key, so it always fell back to "Not shipped").
+            $rawOrder = (isset($order) && is_array($order)) ? $order : [];
+            $parsedOrder = $sallaContext ? $this->parseSallaContext($sallaContext) : [];
+            $reference = trim((string) ($rawOrder['reference_id'] ?? $parsedOrder['order_number'] ?? ''));
+            $total = trim((string) ($parsedOrder['total'] ?? ''));
+            $currency = trim((string) ($parsedOrder['currency'] ?? 'SAR'));
             $currentStatusText = trim((string) $message->content);
             $hasIdentifier = (bool) preg_match('/(?:#?\d{5,12})|(?:\+?\d[\d\s().-]{7,17}\d)/u', $currentStatusText);
+
+            $status = '';
+            $shipping = '';
+            if ($rawOrder !== []) {
+                $sallaServiceForStatus = new SallaService();
+                $statusInfo = $sallaServiceForStatus->resolveOrderStatusForCustomer($rawOrder);
+                $status = $statusInfo['name'];
+                if ($statusInfo['is_cod_awaiting_delivery']) {
+                    $status .= $detectedLanguage === 'arabic'
+                        ? ' (الدفع عند الاستلام، لا حاجة للدفع الآن)'
+                        : ' (cash on delivery — no payment needed now)';
+                }
+                $shippingInfo = $sallaServiceForStatus->describeShippingForCustomer($sallaChannel, $rawOrder, $detectedLanguage);
+                $shipping = $shippingInfo['text'];
+            }
+            $order = $rawOrder !== [] ? $rawOrder : $parsedOrder;
 
             if ($order !== []) {
                 $statusReply = $detectedLanguage === 'arabic'
                     ? 'لقيت طلبك' . ($reference !== '' ? " رقم #{$reference}" : '') . ($status !== '' ? " وحالته: {$status}" : '')
                         . ($total !== '' ? "، والإجمالي {$total} {$currency}" : '')
-                        . ($shipping !== '' && $shipping !== 'Not shipped' ? "، وحالة الشحن: {$shipping}" : '') . '.'
+                        . ($shipping !== '' ? "، وحالة الشحن: {$shipping}" : '') . '.'
                     : 'I found your order' . ($reference !== '' ? " #{$reference}" : '') . ($status !== '' ? " with status: {$status}" : '')
                         . ($total !== '' ? ". Total: {$total} {$currency}" : '')
-                        . ($shipping !== '' && $shipping !== 'Not shipped' ? ". Shipping: {$shipping}" : '') . '.';
+                        . ($shipping !== '' ? ". Shipping: {$shipping}" : '') . '.';
             } elseif ($sallaOrderReferenceMatchedUnverified) {
                 $statusReply = $detectedLanguage === 'arabic'
                     ? 'وجدت رقم الطلب، لكن لحماية بياناتك أرسل رقم الجوال المستخدم عند إتمام الشراء حتى أتحقق من حالة الطلب.'
@@ -1734,6 +1768,14 @@ class ProcessAutoReply implements ShouldQueue
                 $statusCheckoutState['pending_salla_status_reference_id'] = $referenceToVerify;
             } else {
                 unset($statusCheckoutState['pending_salla_status_reference_id']);
+            }
+            // A phone that just verified ownership of a found order is this
+            // conversation's customer going forward; remember it so the next
+            // order-status question in the same conversation can skip asking
+            // for it again. Only ever set from a phone that matched an actual
+            // order -- never from an unverified guess.
+            if ($rawOrder !== [] && !empty($phoneMatch)) {
+                $statusCheckoutState['verified_order_status_phone'] = $phoneMatch;
             }
             $verifiedReference = trim((string) ($order['reference_id'] ?? ''));
             $savedCompletedReference = trim((string) ($statusCheckoutState['order_number'] ?? ''));

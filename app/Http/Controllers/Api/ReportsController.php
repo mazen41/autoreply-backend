@@ -166,7 +166,7 @@ class ReportsController extends Controller
     public function aiPerformance(Request $request)
     {
         $range = $this->dashboardRange($request, 30);
-        $automatedSources = ['campaign', 'email_campaign', 'sequence', 'automation', 'proactive'];
+        $automatedSources = \App\Support\AutomatedMessageSources::all();
         $customerReplyMessages = fn () => $this->messagesForRange($range)
             ->where('direction', 'outbound')
             ->where(fn ($query) => $query->whereNull('source')->orWhereNotIn('source', $automatedSources));
@@ -387,7 +387,7 @@ class ReportsController extends Controller
     {
         $range = $this->dashboardRange($request);
         $totalMessages = $this->messagesForRange($range)->count();
-        $automatedSources = ['campaign', 'email_campaign', 'sequence', 'automation', 'proactive'];
+        $automatedSources = \App\Support\AutomatedMessageSources::all();
         $aiReplies = $this->messagesForRange($range)
             ->where('direction', 'outbound')
             ->where('is_ai', true)

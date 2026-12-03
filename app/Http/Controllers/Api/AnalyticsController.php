@@ -72,7 +72,7 @@ class AnalyticsController extends Controller
             })
             ->whereBetween('created_at', [$startDate, $endDate]);
 
-        $automatedSources = ['campaign', 'email_campaign', 'sequence', 'automation', 'proactive'];
+        $automatedSources = \App\Support\AutomatedMessageSources::all();
         $aiResponses = (clone $messagesInRange)->where('direction', 'outbound')->where('is_ai', true)
             ->where(fn ($query) => $query->whereNull('source')->orWhereNotIn('source', $automatedSources))->count();
         $totalOutbound = (clone $messagesInRange)->where('direction', 'outbound')

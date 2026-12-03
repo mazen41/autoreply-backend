@@ -35,7 +35,7 @@ class AnalyticsService
         $totalConversations = $conversations->count();
         $totalMessages = $messages->count();
         $aiMessages = $messages->where('is_ai', true)->count();
-        $humanMessages = $messages->where('is_ai', false)->count();
+        $humanMessages = $messages->where('is_ai', false)->reject(fn ($message) => \App\Support\AutomatedMessageSources::isAutomated($message->source))->count();
         
         // Calculate average response time
         $avgResponseTime = $this->medianResponseTimeSeconds($businessId, $startDate, $endDate) ?? 0.0;

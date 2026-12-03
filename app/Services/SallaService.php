@@ -932,9 +932,16 @@ class SallaService
                 $hintCity = DB::table('salla_city_reference_cities')
                     ->where('country_id', $countryId)
                     ->where('salla_city_id', (int) $cityHint)
-                    ->first();
+                    ->first()
+                    ?? DB::table('salla_city_reference_cities')
+                        ->where('salla_city_id', (int) $cityHint)
+                        ->first();
                 if ($hintCity) {
                     $matchedCityId = (int) $hintCity->salla_city_id;
+                    $matchedCityNameLength = 1000;
+                } elseif ((int) $cityHint > 0) {
+                    // Accept a previously resolved raw Salla city ID even if the reference table is empty.
+                    $matchedCityId = (int) $cityHint;
                     $matchedCityNameLength = 1000;
                 }
             } else {

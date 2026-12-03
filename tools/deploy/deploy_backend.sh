@@ -9,7 +9,7 @@ for v in 7.1 7.2 7.3 7.4 8.0 8.1 8.2 8.3 8.4 8.5; do
   systemctl restart php$v-fpm && echo "php$v-fpm restarted" || echo "php$v-fpm FAILED"
 done
 systemctl restart clp-php-fpm && echo "clp-php-fpm restarted" || echo "clp-php-fpm FAILED"
-supervisorctl restart horizon
+# horizon is NOT restarted: it belongs to DoneExpress (/home/doneexpress-store), not NazBiz
 supervisorctl restart 'nazbiz-worker:*'
 supervisorctl restart nazbiz-scheduler
 sleep 10

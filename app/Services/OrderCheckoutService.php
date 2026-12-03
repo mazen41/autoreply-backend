@@ -727,9 +727,12 @@ class OrderCheckoutService
             $text
         );
         $hasNumberedAddress = (bool) preg_match('/(?:^|[,،\s])\d{1,5}\s+\p{L}|\p{L}[^,،\n]{0,40}\s+\d{1,5}(?:[,،\s]|$)/u', $text);
+        // A phone number is not an address component: 'My name is X, phone 0115...' has a comma,
+        // letters and digits, but no address. Digits inside a phone-number run do not count.
+        $withoutPhone = preg_replace('/\+?\d[\d\s\-]{6,}\d/u', ' ', $text) ?? $text;
         $hasMultipleComponents = preg_match_all('/[,،\n]/u', $text) >= 1
             && preg_match('/\p{L}/u', $text)
-            && preg_match('/\d/u', $text);
+            && preg_match('/\d/u', $withoutPhone);
 
         return $hasLocationTerm || $hasNumberedAddress || $hasMultipleComponents;
     }

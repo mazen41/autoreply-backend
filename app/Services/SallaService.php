@@ -9,6 +9,7 @@ use Illuminate\Support\Facades\Cache;
 use App\Models\Channel;
 use App\Helpers\SallaPhoneHelper;
 use App\Exceptions\SallaOrderValidationException;
+use App\Support\OrderFlowLog;
 
 class SallaService
 {
@@ -898,6 +899,7 @@ class SallaService
             Log::info('SallaService: country could not be determined for shipping address', [
                 'channel_id' => $channel->id,
             ]);
+            OrderFlowLog::write('shipping_resolve_failed', ['channel_id' => $channel->id, 'failed_check' => 'country_undetermined', 'value' => $freeformAddress]);
             return null;
         }
 
@@ -971,6 +973,7 @@ class SallaService
                     'city_hint' => $cityHint,
                     'candidate_count' => isset($hintRows) ? $hintRows->count() : 0,
                 ]);
+                OrderFlowLog::write('shipping_resolve_failed', ['channel_id' => $channel->id, 'failed_check' => 'city_hint_unresolved', 'value' => $freeformAddress, 'city_hint' => $cityHint, 'country_id' => (int) $countryId, 'country_code' => $countryCode]);
                 return null;
             }
         }
@@ -1053,6 +1056,7 @@ class SallaService
                 'cities_checked' => $catalogHealthy ? (int) ($catalog->saved_city_count ?? 0) : 0,
                 'candidate_count' => $cities->count(),
             ]);
+            OrderFlowLog::write('shipping_resolve_failed', ['channel_id' => $channel->id, 'failed_check' => 'city_unmatched', 'value' => $freeformAddress, 'country_code' => $countryCode, 'catalog_healthy' => $catalogHealthy, 'city_hint' => $cityHint]);
             return null;
         }
 
@@ -1556,6 +1560,30 @@ class SallaService
     }
 
     /**
+     * Name the single input that made buildCanonicalOrderPayload return null, and its value.
+     * Checks mirror that method's early returns, in the same order.
+     *
+     * @return array{field: ?string, value: ?string, reason: string}
+     */
+    private function diagnoseCanonicalPayloadBlocker(Channel $channel, string $phone, string $address, string $cityHint): array
+    {
+        if (SallaPhoneHelper::normalize($phone) === null) {
+            return ['field' => 'phone', 'value' => $phone, 'reason' => 'phone_country_not_determined'];
+        }
+        if (!SallaPhoneHelper::isValidFormat($phone)) {
+            return ['field' => 'phone', 'value' => $phone, 'reason' => 'phone_invalid_format'];
+        }
+        if (trim($address) === '') {
+            return ['field' => 'address', 'value' => '', 'reason' => 'address_empty'];
+        }
+        if (!$this->resolveShippingAddressForChannel($channel, $address, $phone, $cityHint)) {
+            return ['field' => 'delivery_city', 'value' => $cityHint !== '' ? $cityHint : $address, 'reason' => 'shipping_address_unmapped'];
+        }
+
+        return ['field' => null, 'value' => null, 'reason' => 'unidentified_after_checks_passed'];
+    }
+
+    /**
      * Create an order in Salla store using channel-aware auto-refresh token.
      */
     public function createOrderForChannel(Channel $channel, array $data = []): array
@@ -1600,13 +1628,29 @@ class SallaService
                 return ['status' => 'needs_fields', 'missing_fields' => $presubmitMissing];
             }
 
-            $data = $this->buildCanonicalOrderPayload($channel, $data);
-            if ($data === null) {
-                Log::warning('Salla order payload preflight failed before order request', [
+            // Capture the inputs the checks need BEFORE the payload is rebuilt, so a null
+            // result can be attributed to the real blocker instead of always 'delivery_city'.
+            $phoneBeforeBuild = (string) ($data['phone'] ?? $data['customer_phone'] ?? '');
+            $addressBeforeBuild = (string) ($data['address'] ?? $data['customer_address'] ?? '');
+            $cityHintBeforeBuild = (string) ($data['delivery_city'] ?? '');
+            $payload = $this->buildCanonicalOrderPayload($channel, $data);
+            if ($payload === null) {
+                $blocker = $this->diagnoseCanonicalPayloadBlocker(
+                    $channel, $phoneBeforeBuild, $addressBeforeBuild, $cityHintBeforeBuild
+                );
+                OrderFlowLog::write('payload_null', [
                     'channel_id' => $channel->id,
+                    'failed_check' => $blocker['field'],
+                    'value' => $blocker['value'],
+                    'reason' => $blocker['reason'],
                 ]);
-                return ['status' => 'needs_fields', 'missing_fields' => ['delivery_city']];
+                if ($blocker['field'] === null) {
+                    // No known customer-fixable cause: fail closed, never ask the customer.
+                    throw new \Exception('Canonical Salla order payload could not be constructed for an unidentified reason (' . $blocker['reason'] . ').');
+                }
+                return ['status' => 'needs_fields', 'missing_fields' => [$blocker['field']]];
             }
+            $data = $payload;
         }
 
         if (empty($data)) {

@@ -2,6 +2,7 @@
 
 namespace App\Jobs;
 
+use App\Support\OrderFlowLog;
 use App\Models\Channel;
 use App\Models\Conversation;
 use App\Models\Message;
@@ -2528,6 +2529,7 @@ class ProcessAutoReply implements ShouldQueue
                 || empty($checkoutStateBeforeIncoming['delivery_city'])) {
                 // Only a changed address, or one that never had a city, may clear the
                 // city. An unchanged address keeps the city already resolved for it.
+                OrderFlowLog::write('delivery_city_cleared', ['conversation_id' => $conversation->id, 'failed_check' => 'delivery_city', 'value' => (string) ($updatedCheckoutState['address'] ?? ''), 'address_changed' => ($updatedCheckoutState['address'] ?? null) !== ($checkoutStateBeforeIncoming['address'] ?? null), 'had_city_before' => !empty($checkoutStateBeforeIncoming['delivery_city'])]);
                 unset($updatedCheckoutState['delivery_city']);
                 unset($updatedCheckoutState['delivery_country_code']);
             }
@@ -6111,6 +6113,12 @@ $aiResponse = $intro
             $missingFields = array_values(array_diff((array) ($orderData['missing_fields'] ?? []), ['geo_coordinates']));
             $freshState = is_array($conversation->fresh()->checkout_state) ? $conversation->fresh()->checkout_state : $checkoutState;
             $freshState['confirmation_state'] = 'collecting_info';
+            // A reported phone must not stay in state: the customer is asked again and
+            // the new value overwrites the old one. Never report a field as missing while
+            // its previous value still sits in checkout state.
+            if (in_array('phone', $missingFields, true)) {
+                unset($freshState['phone'], $freshState['customer_phone']);
+            }
             unset(
                 $freshState['confirmation_summary_message_id'],
                 $freshState['confirmation_summary_fingerprint'],
@@ -6130,6 +6138,13 @@ $aiResponse = $intro
                 'block' => 'block or floor', 'district' => 'district',
                 'short_address' => 'short national address', 'additional_number' => 'additional building number',
             ];
+            // phone and address are checkout fields the bot must be able to name.
+            $labels['phone'] = $detectedLanguage === 'arabic'
+                ? "\u{0631}\u{0642}\u{0645} \u{0627}\u{0644}\u{062C}\u{0648}\u{0627}\u{0644}"
+                : 'phone number';
+            $labels['address'] = $detectedLanguage === 'arabic'
+                ? "\u{0627}\u{0644}\u{0639}\u{0646}\u{0648}\u{0627}\u{0646} \u{0627}\u{0644}\u{0643}\u{0627}\u{0645}\u{0644}"
+                : 'full delivery address';
             $details = array_values(array_filter(array_map(fn ($field) => $labels[$field] ?? null, $missingFields)));
             if ($details === [] && in_array('geo_coordinates', (array) ($orderData['missing_fields'] ?? []), true)) {
                 $details = [$detectedLanguage === 'arabic'

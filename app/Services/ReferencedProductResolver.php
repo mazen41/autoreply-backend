@@ -105,8 +105,17 @@ class ReferencedProductResolver
         // reply-to reference of its own, and if the customer DID genuinely quote
         // a specific message, that still resolves correctly below since this
         // block only fires when the content is nothing but a bare number.
-        $pendingChoices = data_get($pendingConfirmationMessage?->metadata, 'pending_product_choices');
-        $pendingChoiceIntent = data_get($pendingConfirmationMessage?->metadata, 'pending_product_choice_intent', 'place_order');
+        // Only the newest numbered list in this conversation may answer a digit or a
+        // list link. Older lists are ignored, and a newer list without a stored map
+        // never falls back to an older one.
+        $latestList = $this->latestNumberedListMessage($conversation, $message);
+        $pendingChoices = data_get($latestList?->metadata, 'pending_product_choices');
+        $pendingChoiceIntent = data_get($latestList?->metadata, 'pending_product_choice_intent', 'place_order');
+        if ($latestList && !is_array($pendingChoices) && $this->extractBareDigit($content) !== null) {
+            $base['resolution'] = 'ambiguous';
+            $base['match_method'] = 'choice_number';
+            return $base;
+        }
         // Product links sent by our own Salla catalog list contain the numeric
         // product ID as the final `p{id}` path segment. Resolve only inside the
         // active business/store scope, preferring the exact list map we sent.
@@ -163,6 +172,39 @@ class ReferencedProductResolver
                 $base['is_pointer'] = true;
                 return $base;
             }
+
+            // Not in the local catalog cache: read the product from this store's own
+            // Salla account (scoped to the connection) so a pasted link is not lost.
+            try {
+                $remote = app(\App\Services\SallaService::class)->getProductDetailsForChannel($eligibleConnection, $externalId);
+            } catch (\Throwable $remoteException) {
+                $remote = [];
+            }
+            if (!empty($remote['name']) && is_numeric($remote['price'] ?? null)) {
+                $base['resolution'] = 'resolved';
+                $base['match_method'] = 'salla_product_url';
+                $base['product'] = [
+                    'id' => $externalId,
+                    'salla_product_id' => $externalId,
+                    'commerce_external_id' => $externalId,
+                    'commerce_channel_id' => (int) $eligibleConnection->id,
+                    'provider' => 'salla',
+                    'name' => (string) $remote['name'],
+                    'price' => (float) $remote['price'],
+                    'currency' => (string) ($remote['currency'] ?? 'SAR'),
+                    'sku' => $remote['sku'] ?? null,
+                    'available' => (int) ($remote['quantity'] ?? 1) > 0,
+                    'stock_quantity' => (int) ($remote['quantity'] ?? 0),
+                    'options' => (array) ($remote['options'] ?? []),
+                ];
+                $base['is_pointer'] = true;
+                Log::info('Salla product link resolved from store API', [
+                    'conversation_id' => $conversation->id,
+                    'message_id' => $message->id,
+                    'product_id' => $externalId,
+                ]);
+                return $base;
+            }
         }
         if (is_array($pendingChoices) && $pendingChoices !== [] && ($digit = $this->extractBareDigit($content)) !== null) {
             $selectedChoice = collect($pendingChoices)->first(fn ($choice, $index) => is_array($choice)
@@ -171,6 +213,13 @@ class ReferencedProductResolver
                 $base['resolution'] = 'resolved';
                 $base['match_method'] = 'choice_number';
                 $base['product'] = $selectedChoice;
+                Log::info('Product list pick resolved', [
+                    'conversation_id' => $conversation->id,
+                    'message_id' => $message->id,
+                    'list_message_id' => $latestList?->id,
+                    'product_id' => (string) ($selectedChoice['salla_product_id'] ?? $selectedChoice['commerce_external_id'] ?? ''),
+                    'choice_number' => $digit,
+                ]);
                 $base['is_pointer'] = true;
                 $base['choice_intent'] = $pendingChoiceIntent === 'question' ? 'question' : 'place_order';
                 return $base;
@@ -385,6 +434,24 @@ if ($referenceId !== null && $referenceId !== '') {
             }
         }
         return false;
+    }
+
+    /** The newest outbound list before this inbound message: stored choices or numbered content. */
+    private function latestNumberedListMessage(Conversation $conversation, Message $message): ?Message
+    {
+        return Message::query()
+            ->where('conversation_id', $conversation->id)
+            ->where('direction', 'outbound')
+            ->where('id', '<', $message->id)
+            ->orderByDesc('id')
+            ->limit(30)
+            ->get()
+            ->first(fn (Message $candidate): bool => is_array(data_get($candidate->metadata, 'pending_product_choices'))
+                || is_array(data_get($candidate->metadata, 'pending_option_choices'))
+                || preg_match_all('/^\s*\d{1,2}[.)]\s+\S/mu', (string) $candidate->content) >= 2
+                // Option prompts (size/color) are often one line: "1. 42-L 2. 40-M".
+                // Count them as a list so an older catalog list can never answer.
+                || preg_match_all('/(?:^|\s)\d{1,2}[.)]\s+\S/u', (string) $candidate->content) >= 2);
     }
 
     private function clearPendingConfirmation(?Message $message): void

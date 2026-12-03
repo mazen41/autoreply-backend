@@ -633,7 +633,7 @@ class OrderCheckoutService
             'product_currency' => $referencedProduct['currency']         ?? ($existingState['product_currency'] ?? null),
             'salla_product_options' => $referencedProduct['options'] ?? ($existingState['salla_product_options'] ?? null),
             'product_choice_number' => $referencedProduct['display_number'] ?? ($existingState['product_choice_number'] ?? null),
-            'quantity'         => $extractedQuantity                    ?? ($existingState['quantity'] ?? null),
+            'quantity'         => $extractedQuantity                    ?? ($existingState['quantity'] ?? 1),
             'full_name'        => $extractedName                     ?? $existingName,
             'phone'            => $extractedPhone                    ?? $existingPhone,
             'customer_phone'   => $extractedPhone                    ?? $existingPhone, // Alias for backward compatibility
@@ -959,7 +959,7 @@ class OrderCheckoutService
                 $requiredFields,
                 [
                     'street_number', 'block', 'short_address', 'building_number',
-                    'additional_number', 'postal_code', 'geo_coordinates',
+                    'postal_code', 'geo_coordinates',
                 ]
             )));
         }

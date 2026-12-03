@@ -1020,7 +1020,7 @@ class ProcessAutoReply implements ShouldQueue
         // A number picked from a Salla catalog list is a product selection.
         // Start checkout deterministically so this turn never reaches the LLM.
         if ($sallaChannel
-            && ($referenceResolution['match_method'] ?? null) === 'choice_number'
+            && in_array($referenceResolution['match_method'] ?? null, ['choice_number', 'salla_product_url'], true)
             && ($referenceResolution['resolution'] ?? null) === 'resolved') {
             $isPlaceOrder = true;
             $isProductAggregate = false;
@@ -2524,7 +2524,10 @@ class ProcessAutoReply implements ShouldQueue
             if ($resolvedShipping && !empty($resolvedShipping['city_id'])) {
                 $updatedCheckoutState['delivery_city'] = (string) $resolvedShipping['city_id'];
                 $updatedCheckoutState['delivery_country_code'] = $resolvedShipping['country_code'] ?? null;
-            } else {
+            } elseif (($updatedCheckoutState['address'] ?? null) !== ($checkoutStateBeforeIncoming['address'] ?? null)
+                || empty($checkoutStateBeforeIncoming['delivery_city'])) {
+                // Only a changed address, or one that never had a city, may clear the
+                // city. An unchanged address keeps the city already resolved for it.
                 unset($updatedCheckoutState['delivery_city']);
                 unset($updatedCheckoutState['delivery_country_code']);
             }
@@ -3377,6 +3380,7 @@ class ProcessAutoReply implements ShouldQueue
 
         // Step 4: Single AI Call with JSON Output
         try {
+            $context['conversation_history'] = $this->conversationHistoryForAi($contextMessages, (string) $message->content);
             $aiResult = AICapabilitiesService::callAIWithJSON($message->content, $context);
         } catch (\App\Exceptions\InsufficientAiCreditsException $exception) {
             Log::info('ProcessAutoReply: AI generation skipped because estimated reservation exceeds available credits', [
@@ -5837,6 +5841,42 @@ $aiResponse = $intro
     }
 
     /**
+     * Recent turns as chat messages for the model. The current inbound message is
+     * removed because it is sent separately; consecutive same-role turns are merged.
+     */
+    private function conversationHistoryForAi(array $contextMessages, string $currentText): array
+    {
+        $turns = [];
+        foreach ($contextMessages as $item) {
+            $rawRole = (string) ($item['role'] ?? '');
+            if ($rawRole === 'system') {
+                continue;
+            }
+            $role = $rawRole === 'assistant' ? 'assistant' : 'user';
+            $content = trim((string) ($item['content'] ?? ''));
+            if ($content === '') {
+                continue;
+            }
+            $content = mb_substr($content, 0, 1000);
+            $last = count($turns) - 1;
+            if ($last >= 0 && $turns[$last]['role'] === $role) {
+                $turns[$last]['content'] .= "\n" . $content;
+            } else {
+                $turns[] = ['role' => $role, 'content' => $content];
+            }
+        }
+
+        $last = count($turns) - 1;
+        if ($last >= 0 && $turns[$last]['role'] === 'user'
+            && $turns[$last]['content'] === mb_substr(trim($currentText), 0, 1000)) {
+            array_pop($turns);
+        }
+
+        // Keep the most recent turns; the earliest ones are the least relevant.
+        return array_slice($turns, -16);
+    }
+
+    /**
      * Detect language of message (simple heuristic)
      */
     private function detectLanguage(string $text): string
@@ -6181,9 +6221,6 @@ $aiResponse = $intro
         // Only the checkout state changes here. Escalation fields are left as they are,
         // so this path cannot clear a human hand-off that was set for another reason.
         $conversation->update(['checkout_state' => $completedState]);
-        HandoffTask::where('conversation_id', $conversation->id)
-            ->where('status', 'open')
-            ->update(['status' => 'resolved', 'resolved_at' => now()]);
 
         $replyMessage = Message::create([
             'conversation_id' => $conversation->id,
@@ -6571,6 +6608,19 @@ $aiResponse = $intro
         string $source,
         array $metadata = []
     ): bool {
+        if (isset($metadata['pending_product_choices'])) {
+            // A new numbered list replaces every older list in this conversation.
+            Message::query()
+                ->where('conversation_id', $conversation->id)
+                ->where('direction', 'outbound')
+                ->whereJsonContainsKey('metadata->pending_product_choices')
+                ->get()
+                ->each(function (Message $older): void {
+                    $olderMetadata = (array) $older->metadata;
+                    unset($olderMetadata['pending_product_choices'], $olderMetadata['pending_product_choice_intent']);
+                    $older->update(['metadata' => $olderMetadata ?: null]);
+                });
+        }
         $replyMessage = Message::create([
             'conversation_id' => $conversation->id,
             'content' => $reply,
@@ -6609,7 +6659,9 @@ $aiResponse = $intro
             'delivery_address_present' => !empty($checkoutState['address'] ?? $checkoutState['customer_address'] ?? ''),
         ]);
         $lockKey = "create_order_lock_conv_{$conversation->id}";
-        $lock = Cache::store('database')->lock($lockKey, 10);
+        // Must outlive the Salla HTTP call (30s) and the job timeout (75s); a shorter
+        // lock can expire mid-request and let a second job observe a half-finished attempt.
+        $lock = Cache::store('database')->lock($lockKey, 120);
 
         if (!$lock->get()) {
             Log::warning('ProcessAutoReply: order creation skipped because conversation lock is held', [
@@ -6736,7 +6788,8 @@ $aiResponse = $intro
                     'success' => true,
                     'id' => $attempt->external_order_id,
                     'order_id' => $attempt->external_order_id,
-                    'order_number' => $attempt->order_number ?: $attempt->external_order_id,
+                    // Never show the internal provider ID to the customer as an order number.
+                    'order_number' => $attempt->order_number ?: null,
                     'external_source' => $attempt->provider,
                     'total' => (float) ($checkoutState['product_price'] ?? 0),
                     'status' => 'completed',
@@ -6782,10 +6835,15 @@ $aiResponse = $intro
                         $knownRequired = is_array($conversation->fresh()->checkout_state)
                             ? (array) ($conversation->fresh()->checkout_state['salla_required_fields'] ?? [])
                             : [];
-                        $mergedRequired = array_values(array_diff(
-                            array_unique(array_merge($knownRequired, (array) $sallaRes['missing_fields'])),
+                        // Replace, don't accumulate: Salla's latest rejection is the current
+                        // truth. Accumulating kept fields the store had stopped requiring.
+                        $latestRejected = array_values(array_diff(
+                            array_unique((array) $sallaRes['missing_fields']),
                             ['geo_coordinates']
                         ));
+                        $mergedRequired = $latestRejected !== []
+                            ? $latestRejected
+                            : array_values(array_diff($knownRequired, ['geo_coordinates']));
                         $stateWithRequired = is_array($conversation->fresh()->checkout_state) ? $conversation->fresh()->checkout_state : [];
                         $stateWithRequired['salla_required_fields'] = $mergedRequired;
                         $stateWithRequired['confirmation_state'] = 'collecting_info';
@@ -6856,7 +6914,10 @@ $aiResponse = $intro
                         || str_contains(strtolower($e->getMessage()), 'scope missing')
                         || str_contains(strtolower($e->getMessage()), 'rate limited')) {
                         $attempt->update(['status' => 'failed']);
-                    } elseif ($e instanceof \App\Exceptions\SallaOrderSubmissionException) {
+                    } else {
+                        // Timeouts and other non-definitive failures: the provider may have
+                        // accepted the order. Mark unknown so the attempt is never left in
+                        // 'submitting' (which silently blocks retries) and stays fail-closed.
                         $attempt->update(['status' => 'unknown']);
                     }
                     if ($sallaPreflightRejected) {
@@ -7384,7 +7445,7 @@ $aiResponse = $intro
             . 'Name: ' . trim((string) ($checkoutState['full_name'] ?? '')) . "\n"
             . 'Phone: ' . (\App\Services\OrderCheckoutService::isValidPhone($phone) ? trim((string) $phone) : 'not provided yet') . "\n"
             . (!empty($checkoutState['delivery_city'] ?? $checkoutState['city']) ? 'City: ' . trim((string) ($checkoutState['delivery_city'] ?? $checkoutState['city'])) . "\n" : '')
-            . (!empty($checkoutState['district'] ?? $checkoutState['delivery_district']) ? 'District: ' . trim((string) ($checkoutState['district'] ?? $checkoutState['delivery_district'])) . "\n" : '')
+            . (!empty($checkoutState['district'] ?? ($checkoutState['delivery_district'] ?? null)) ? 'District: ' . trim((string) ($checkoutState['district'] ?? ($checkoutState['delivery_district'] ?? null))) . "\n" : '')
             . 'Delivery address: ' . trim((string) ($checkoutState['address'] ?? $checkoutState['customer_address'] ?? '')) . "\n"
             . (!empty($checkoutState['building_number']) ? 'Building number: ' . trim((string) $checkoutState['building_number']) . "\n" : '')
             . (!empty($checkoutState['additional_number']) ? 'Additional number: ' . trim((string) $checkoutState['additional_number']) . "\n" : '')

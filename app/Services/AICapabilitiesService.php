@@ -12,6 +12,7 @@ class AICapabilitiesService
 {
     private static ?string $lastRequestProvider = null;
     private static ?string $lastRequestModel = null;
+    private static string $lastLanguage = 'english';
     private static array $lastRequestUsage = [];
 
     private static function getAIProvider(array $context = []): string
@@ -921,10 +922,19 @@ JSON;
             self::$lastRequestUsage = [];
             $systemPrompt = self::getUltimateSystemPrompt($context);
 
-            $messages = [
-                ['role' => 'system', 'content' => $systemPrompt],
-                ['role' => 'user',   'content' => $message],
-            ];
+            self::$lastLanguage = ($context['language'] ?? 'english') === 'arabic' ? 'arabic' : 'english';
+
+            // Real prior turns, so the model continues the conversation instead
+            // of answering each message cold. The current message goes last.
+            $messages = [['role' => 'system', 'content' => $systemPrompt]];
+            foreach ((array) ($context['conversation_history'] ?? []) as $turn) {
+                if (is_array($turn)
+                    && in_array($turn['role'] ?? null, ['user', 'assistant'], true)
+                    && trim((string) ($turn['content'] ?? '')) !== '') {
+                    $messages[] = ['role' => $turn['role'], 'content' => (string) $turn['content']];
+                }
+            }
+            $messages[] = ['role' => 'user', 'content' => $message];
 
             $generate = function () use ($messages, &$context) {
                 return self::callAIChatWithRetry($messages, $context, max(1, (int) config('services.ai.retries', 3)));
@@ -1165,11 +1175,26 @@ JSON;
             ];
         }
 
+        // A bad model output is not a reason to hand the customer to a human on
+        // the first try. Ask them to rephrase, in the conversation's language, with
+        // wording that varies. The caller escalates only after repeated failures.
+        $replies = self::$lastLanguage === 'arabic'
+            ? [
+                'معلش، ما قدرتش أفهم الرسالة دي بوضوح. ممكن تكتبها بكلمة أو اتنين؟',
+                'حصلت مشكلة بسيطة في الرد. قولي تاني تحب أساعدك في إيه؟',
+                'آسف على التأخير، ابعتلي سؤالك تاني وأنا معاك.',
+            ]
+            : [
+                "Sorry, I didn't quite follow that. Could you put it in a few words?",
+                'I hit a small hiccup there. What would you like to know?',
+                'Sorry for the delay, could you send that again? I am right here.',
+            ];
+
         return [
             'success' => false,
-            'reply' => "I apologize, but I'm having trouble processing your request right now. Let me connect you with a human agent who can help you better.",
-            'intent' => 'escalation',
-            'needs_escalation' => true,
+            'reply' => $replies[array_rand($replies)],
+            'intent' => 'question',
+            'needs_escalation' => false,
             'confidence' => 0.5,
             'validation' => ['valid' => false, 'reasons' => [$failureCode]],
             'failure_code' => $failureCode,
@@ -1483,7 +1508,7 @@ JSON;
                 $systemText .= $msg['content'] . "\n";
             } else {
                 $contents[] = [
-                    'role'  => $msg['role'], // 'user' or 'model'
+                    'role'  => $msg['role'] === 'assistant' ? 'model' : 'user', // Gemini uses 'model', not 'assistant'
                     'parts' => [['text' => $msg['content']]],
                 ];
             }

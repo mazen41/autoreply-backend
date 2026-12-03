@@ -1583,15 +1583,10 @@ class SallaService
 
             // Pre-submit check: ask for missing required fields before any Salla request.
             $requiredFields = (array) ($data['salla_required_fields'] ?? []);
-            // Salla's current Create Order contract requires National Address
-            // fields. We collect customer-entered components and require the
-            // application to resolve coordinates before sending an order.
-            if (strtoupper((string) ($shippingAddress['country_code'] ?? '')) === 'SA') {
-                $requiredFields = array_values(array_unique(array_merge($requiredFields, [
-                    'street_number', 'block', 'short_address', 'building_number',
-                    'additional_number', 'postal_code', 'geo_coordinates',
-                ])));
-            }
+            // Required fields come only from what this store has actually rejected
+            // (salla_required_fields, learned from Salla's 422 responses). A hardcoded
+            // country list forced fields some stores do not need, and geo_coordinates
+            // is never typed by the customer, so it must not block checkout.
             $requiredFields = array_values(array_filter($requiredFields, static fn ($field) => is_string($field) && $field !== ''));
             $presubmitMissing = SallaOrderValidator::missingFields(
                 $data,

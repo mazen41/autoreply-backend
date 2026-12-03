@@ -6464,7 +6464,7 @@ $aiResponse = $intro
 
         $summaryProductName = trim((string) ($checkoutState['product_name'] ?? ''));
         $summaryPrice = !empty($checkoutState['salla_variant_price'])
-            ? $checkoutState['salla_variant_price']
+            ? ($checkoutState['salla_variant_price'] ?? null)
             : ($checkoutState['product_price'] ?? null);
         if (empty($checkoutState['salla_product_id'])
             || $summaryProductName === ''
@@ -6500,7 +6500,7 @@ $aiResponse = $intro
         $conversation->update(['checkout_state' => $checkoutState]);
         Log::info('Salla checkout summary reading persisted product', [
             'conversation_id' => $conversation->id,
-            'product_id' => (string) $checkoutState['salla_product_id'],
+            'product_id' => (string) ($checkoutState['salla_product_id'] ?? ''),
             'product_name_present' => $summaryProductName !== '',
             'price_present' => is_numeric($summaryPrice),
             'option_count' => count((array) ($checkoutState['salla_product_options'] ?? [])),

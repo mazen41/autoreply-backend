@@ -425,6 +425,9 @@ class OrderCheckoutService
         }
 
         foreach (array_unique($phoneCandidates) as $candidate) {
+            // The candidate class allows '.', so a sentence-final period is
+            // captured as part of the number. Strip trailing punctuation only.
+            $candidate = rtrim(trim($candidate), " .()-");
             $digits = preg_replace('/\D+/', '', $candidate);
             $international = str_starts_with($candidate, '+') || str_starts_with($candidate, '00');
             $knownNationalFormat = preg_match('/^01[0125][0-9]{8}$/', $digits)

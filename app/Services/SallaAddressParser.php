@@ -27,8 +27,15 @@ class SallaAddressParser
             $text = $cleaned;
         }
 
+        // A sentence that starts a new labelled field ("Cairo. My phone is ...")
+        // ends the address; keep only what precedes that boundary.
+        $text = preg_replace('/[.;]\s+(?:my|the|and|phone|mobile|telephone|tel|email|postal|zip|building|block|district|coordinates|name|full)\b.*$/iu', '', $text) ?? $text;
+
         // Drop a phone/email clause accidentally captured after the address.
         $text = preg_replace('/\s+(?:and\s+)?(?:the\s+)?(?:phone|mobile|email)\b.*$/iu', '', $text) ?? $text;
+        // A sentence-final period is punctuation, not part of the address.
+        $text = trim($text, " \t\n\r\0\x0B,;:-");
+        $text = rtrim($text, '.');
         $text = trim($text, " \t\n\r\0\x0B,;:-");
 
         return $text === '' ? null : $text;

@@ -244,7 +244,7 @@ class SallaOrderStateRecoveryTest extends TestCase
         // Verify the bot didn't send the generic "I'm sorry I'm having a brief issue" message,
         // but instead used the AI reply which had the context
         $botReply2 = Message::where('conversation_id', $conversation->id)
-            ->where('is_ai', true)
+            ->where('direction', 'outbound')
             ->orderBy('id', 'desc')
             ->first();
             

@@ -1685,7 +1685,7 @@ class ProcessAutoReply implements ShouldQueue
                 'hard_keyword_override: ' . $hardEscalation['matched_keyword']
             );
 
-            $escalationMessage = "Sure ðŸ‘ I'm connecting you with a human agent now. Please wait a moment.";
+            $escalationMessage = "Sure 👍 I'm connecting you with a human agent now. Please wait a moment.";
             $replyMessage = Message::create([
                 'conversation_id' => $message->conversation_id,
                 'content' => $escalationMessage,
@@ -4122,7 +4122,7 @@ if (!$isProductBrowseMessage && $commerceChannel && !$summaryConfirmTurn) {
             // Use custom fallback message if configured
             $escalationMessage = !empty($effectiveEscalationConfig['fallback_message'])
                 ? $effectiveEscalationConfig['fallback_message']
-                : "Sure ðŸ‘ I'm connecting you with a team member now. Please wait a moment.";
+                : "Sure 👍 I'm connecting you with a team member now. Please wait a moment.";
 
             $replyMessage = Message::create([
                 'conversation_id' => $message->conversation_id,
@@ -4362,7 +4362,7 @@ $aiResponse = $intro
             ]);
             $aiResponse = $detectedLanguage === 'arabic'
                 ? "عذرًا، لا أستطيع إرسال صور المنتج الآن. سأقوم بتوصيلك بأحد أفراد الفريق ليرسلها لك مباشرة 🙏"
-                : "I'm sorry, I'm not able to send product photos right now. Let me connect you with a team member who can send them directly ðŸ™";
+                : "I'm sorry, I'm not able to send product photos right now. Let me connect you with a team member who can send them directly 🙏";
         }
 
         if ($orderCreationFailedReason === 'salla_store_not_connected') {
@@ -4427,7 +4427,7 @@ $aiResponse = $intro
                 
                 $aiResponse = $detectedLanguage === 'arabic'
                     ? "عذراً، لم أتمكن من تأكيد الطلب لأن مدينتك غير موجودة في نظام الشحن الخاص بنا. هل يمكنك توضيح اسم مدينتك والحي بدقة حتى أتمكن من إرسال الطلب؟ 🙏"
-                    : "I'm sorry, I couldn't confirm your order because your city name wasn't recognized by our shipping system. Could you please reply with your exact city and neighborhood name so I can place it? ðŸ™";
+                    : "I'm sorry, I couldn't confirm your order because your city name wasn't recognized by our shipping system. Could you please reply with your exact city and neighborhood name so I can place it? 🙏";
             }
         }
 
@@ -4592,7 +4592,7 @@ $aiResponse = $intro
                             (!empty($customerName) ? " Thank you, {$customerName}" : '') . "\n" .
                             (!empty($productName)  ? "Product: {$productName}\n" : '') .
                             "Order #: {$realOrderNumber}\n" .
-                            "We'll contact you shortly to confirm the details ðŸš€";
+                            "We'll contact you shortly to confirm the details 🚀";
                     }
 
                     // Persist completed checkout state so tests/callers can verify the order ID
@@ -4766,7 +4766,7 @@ $aiResponse = $intro
                         $aiResponse = "عذراً، واجهنا مشكلة تقنية في إتمام طلبك الآن 😔\n" .
                             "سيتواصل معك أحد فريقنا قريباً لإتمام الطلب يدوياً. نعتذر عن الإزعاج.";
                     } else {
-                        $aiResponse = "I'm sorry, we encountered a technical issue processing your order ðŸ˜”\n" .
+                        $aiResponse = "I'm sorry, we encountered a technical issue processing your order 😔\n" .
                             "A team member will contact you shortly to complete your order manually. We apologize for the inconvenience.";
                     }
 

@@ -235,9 +235,12 @@ class HandoffTaskFlowTest extends TestCase
     {
         $user = User::factory()->create();
         $business = BusinessProfile::factory()->create(['user_id' => $user->id]);
+        // Pin the platform. ChannelFactory picks a random type, and a whatsapp channel
+        // hits the unofficial-send risk gate, which makes these tests flaky.
         $channel = Channel::factory()->create([
             'user_id' => $user->id,
             'business_id' => $business->id,
+            'type' => 'facebook',
             'ai_enabled' => false,
         ]);
         $conversation = Conversation::create([

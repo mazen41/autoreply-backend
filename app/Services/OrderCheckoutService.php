@@ -198,8 +198,13 @@ class OrderCheckoutService
             }
         }
 
-        // A city-only reply is also a valid lookup query.
-        if (count($parts) <= 1 && !preg_match('/\d/u', $address)) {
+        // A city-only reply is also a valid lookup query. It must be a plausible city
+        // name: a confirmation or checkout command ("Yes, please confirm", "confirm
+        // order") or ordinary chat ("I want this one") is never a city.
+        if (count($parts) <= 1 && !preg_match('/\d/u', $address)
+            && !self::isExplicitOrderConfirmation($address)
+            && !self::isCheckoutCommandText($address)
+            && $this->looksLikeCityName($address)) {
             return trim($address);
         }
 

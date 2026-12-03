@@ -5205,6 +5205,10 @@ $aiResponse = $intro
             $latestCheckoutState['confirmation_summary_message_id'] = $replyMessage->id;
             $latestCheckoutState['confirmation_summary_fingerprint'] = $this->orderFingerprint($latestCheckoutState);
             $latestCheckoutState['confirmation_summary_sent_at'] = now()->toIso8601String();
+            // Record exactly what this summary showed, so confirm submits that state.
+            $replyMessage->update(['metadata' => array_merge((array) $replyMessage->metadata, [
+                'rendered_checkout_state' => $latestCheckoutState,
+            ])]);
             $conversation->update(['checkout_state' => $latestCheckoutState]);
             Log::info('ProcessAutoReply: sent order summary recorded for confirmation', [
                 'conversation_id' => $conversation->id,
@@ -6138,8 +6142,8 @@ $aiResponse = $intro
         string $detectedLanguage
     ): bool {
         $orderInput = [
-            'salla_product_id' => $checkoutState['salla_product_id'],
-            'commerce_external_id' => $checkoutState['commerce_external_id'] ?? $checkoutState['salla_product_id'],
+            'salla_product_id' => $checkoutState['salla_product_id'] ?? null,
+            'commerce_external_id' => $checkoutState['commerce_external_id'] ?? $checkoutState['salla_product_id'] ?? null,
             'commerce_channel_id' => $commerceChannel->id,
             'product_name' => $checkoutState['product_name'] ?? null,
             'product_price' => $checkoutState['product_price'] ?? 0,
@@ -6290,7 +6294,13 @@ $aiResponse = $intro
 
         // Do not retain the held checkout's old product option selections once
         // the store has confirmed order creation.
-        $completedState = [
+        $completedState = array_merge(
+            array_diff_key($checkoutState, array_flip([
+                'salla_options', 'salla_option_titles', 'salla_line_items', 'salla_shipping_quote',
+                'confirmation_state', 'status', 'order_id', 'order_number', 'order_fingerprint',
+                'order_product_id', 'order_connection_id',
+            ])),
+            [
                 'status' => 'completed',
                 'order_id' => $orderId,
                 'order_number' => $customerOrderNumber,
@@ -6298,7 +6308,8 @@ $aiResponse = $intro
                 'order_fingerprint' => $this->orderFingerprint($orderInput),
                 'order_product_id' => (string) ($orderInput['commerce_external_id'] ?? $orderInput['salla_product_id'] ?? ''),
                 'order_connection_id' => (string) $commerceChannel->id,
-            ];
+            ]
+        );
         // Only the checkout state changes here. Escalation fields are left as they are,
         // so this path cannot clear a human hand-off that was set for another reason.
         $conversation->update(['checkout_state' => $completedState]);
@@ -6501,7 +6512,7 @@ $aiResponse = $intro
             'content' => $summary,
             'direction' => 'outbound', 'status' => 'auto', 'is_ai' => false,
             'source' => 'salla_order_summary', 'send_status' => 'pending',
-            'metadata' => ['order_summary' => true],
+            'metadata' => ['order_summary' => true, 'rendered_checkout_state' => $checkoutState],
             'intent' => 'place_order', 'detected_language' => $detectedLanguage,
         ]);
         if ($channel->user_id) broadcast(new \App\Events\MessageReceived($summaryMessage, $conversation, $channel->user_id));
@@ -6655,7 +6666,7 @@ $aiResponse = $intro
                 'content' => $summary,
                 'direction' => 'outbound', 'status' => 'auto', 'is_ai' => false,
                 'source' => 'salla_order_summary', 'send_status' => 'pending',
-                'metadata' => ['order_summary' => true],
+                'metadata' => ['order_summary' => true, 'rendered_checkout_state' => $checkoutState],
                 'intent' => 'place_order', 'detected_language' => $detectedLanguage,
             ]);
             if ($channel->user_id) broadcast(new \App\Events\MessageReceived($replyMessage, $conversation, $channel->user_id));
@@ -6669,6 +6680,7 @@ $aiResponse = $intro
             return true;
         }
 
+        $checkoutState = $this->checkoutStateRenderedInSummary($conversation, $checkoutState);
         if (!$autoSubmissionEnabled) {
             $reply = $detectedLanguage === 'arabic'
                 ? 'لم يتم إرسال الطلب؛ لأن الإرسال التلقائي متوقف حاليًا. سيتواصل معك أحد أفراد الفريق لمساعدتك في إتمامه.'
@@ -6734,6 +6746,40 @@ $aiResponse = $intro
         app(\App\Services\HandoffTaskService::class)->openForConversation($conversation, 'salla_order_submission_unconfirmed');
         $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_order_submission_unconfirmed');
         return true;
+    }
+
+    /**
+     * The checkout state the confirmed summary was rendered from. Confirm submits
+     * this snapshot, so the order is placed with exactly the values the customer
+     * approved. Live workflow fields (confirmation/summary bookkeeping, order status)
+     * stay on the current state. Missing snapshot degrades to the current state.
+     */
+    private function checkoutStateRenderedInSummary(Conversation $conversation, array $current): array
+    {
+        $summaryId = (int) ($current['confirmation_summary_message_id'] ?? 0);
+        if ($summaryId < 1) {
+            return $current;
+        }
+        $metadata = Message::query()
+            ->where('conversation_id', $conversation->id)
+            ->whereKey($summaryId)
+            ->value('metadata');
+        $metadata = is_array($metadata) ? $metadata : (json_decode((string) $metadata, true) ?: []);
+        $rendered = $metadata['rendered_checkout_state'] ?? null;
+        if (!is_array($rendered)) {
+            return $current;
+        }
+        $liveKeys = [
+            'confirmation_state', 'confirmation_summary_message_id', 'confirmation_summary_fingerprint',
+            'confirmation_summary_sent_at', 'checkout_language', 'status', 'order_id', 'updated_at',
+        ];
+        foreach ($rendered as $key => $value) {
+            if (!in_array($key, $liveKeys, true)) {
+                $current[$key] = $value;
+            }
+        }
+
+        return $current;
     }
 
     /** Persist and send a deterministic Salla reply without calling any AI provider. */

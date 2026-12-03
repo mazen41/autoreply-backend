@@ -306,7 +306,21 @@ class OrderCheckoutService
         return null;
     }
 
-    /** Infer Shopify address location fields from explicit address text and phone country. */
+    /**
+     * True when the text is a checkout command (confirm, cancel, summary) rather than
+     * data. Commands must never be stored or used as a delivery city or address.
+     */
+    public static function isCheckoutCommandText(string $text): bool
+    {
+        $normalized = mb_strtolower(trim($text));
+        $normalized = preg_replace('/[\s!.?؟،,]+$/u', '', $normalized) ?? $normalized;
+
+        return (bool) preg_match(
+            '/^(?:confirm(?:\s+order)?|cancel(?:\s+order)?|summary|تأكيد(?:\s+الطلب)?|ملخص(?:\s+الطلب)?|إلغاء(?:\s+الطلب)?|الغاء(?:\s+الطلب)?)$/u',
+            $normalized
+        );
+    }
+
     public function resolveDeliveryLocation(string $address, ?string $phone = null): array
     {
         $country = $this->deliveryCountryForAddress($address, $phone);

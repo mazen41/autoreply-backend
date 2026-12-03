@@ -2020,7 +2020,7 @@ class ProcessAutoReply implements ShouldQueue
             try {
                 $sallaProfile = app(SallaService::class)->findCustomerForChannel(
                     $sallaChannel,
-                    (string) ($updatedCheckoutState['phone'] ?? $updatedCheckoutState['customer_phone'])
+                    (string) ($updatedCheckoutState['phone'] ?? $updatedCheckoutState['customer_phone'] ?? null)
                 );
                 if (empty($updatedCheckoutState['email']) && !empty($sallaProfile['email'])) {
                     $updatedCheckoutState['email'] = $sallaProfile['email'];
@@ -2542,7 +2542,7 @@ class ProcessAutoReply implements ShouldQueue
         if ($commerceChannel?->type === 'salla'
             && !empty($updatedCheckoutState['salla_product_id'])
             && !empty($updatedCheckoutState['full_name'])
-            && !empty($updatedCheckoutState['phone'] ?? $updatedCheckoutState['customer_phone'])
+            && !empty($updatedCheckoutState['phone'] ?? $updatedCheckoutState['customer_phone'] ?? null)
             && !empty($updatedCheckoutState['address'])
             && !empty($resolvedShipping['city_id'])) {
             try {
@@ -6353,7 +6353,7 @@ $aiResponse = $intro
             $conversation->update(['checkout_state' => $checkoutState]);
             $capturedParts = array_filter([
                 !empty($checkoutState['full_name']) ? ($detectedLanguage === 'arabic' ? 'الاسم: ' : 'Name: ') . trim((string) $checkoutState['full_name']) : null,
-                !empty($checkoutState['phone'] ?? $checkoutState['customer_phone']) ? ($detectedLanguage === 'arabic' ? 'الجوال: ' : 'Phone: ') . trim((string) ($checkoutState['phone'] ?? $checkoutState['customer_phone'])) : null,
+                !empty($checkoutState['phone'] ?? $checkoutState['customer_phone'] ?? null) ? ($detectedLanguage === 'arabic' ? 'الجوال: ' : 'Phone: ') . trim((string) ($checkoutState['phone'] ?? $checkoutState['customer_phone'] ?? null)) : null,
             ]);
             $capturedEcho = $capturedParts !== []
                 ? ($detectedLanguage === 'arabic' ? 'تم استلام (' . implode('، ', $capturedParts) . '). ' : 'Captured (' . implode(', ', $capturedParts) . '). ')
@@ -6516,11 +6516,21 @@ $aiResponse = $intro
                 array_diff((array) ($fieldStatus['missing_fields'] ?? []), ['geo_coordinates'])
             )));
             if ($missing === []) {
-                $missing = [$detectedLanguage === 'arabic' ? 'تفاصيل التوصيل' : 'the remaining delivery details'];
+                $missing = [$detectedLanguage === 'arabic' ? 'العنوان التفصيلي والمدينة' : 'the full delivery address and city'];
             }
+            // Echo what was captured so the customer can see nothing was lost.
+            $capturedParts = array_values(array_filter([
+                !empty($checkoutState['full_name']) ? ($detectedLanguage === 'arabic' ? 'الاسم: ' : 'Name: ') . trim((string) $checkoutState['full_name']) : null,
+                !empty($checkoutState['phone'] ?? $checkoutState['customer_phone'] ?? null) ? ($detectedLanguage === 'arabic' ? 'الجوال: ' : 'Phone: ') . trim((string) ($checkoutState['phone'] ?? $checkoutState['customer_phone'] ?? '')) : null,
+            ]));
+            $capturedPrefix = $capturedParts === []
+                ? ''
+                : ($detectedLanguage === 'arabic' ? 'تم استلام (' . implode('، ', $capturedParts) . '). ' : 'Captured (' . implode(', ', $capturedParts) . '). ');
+
             $reply = $detectedLanguage === 'arabic'
                 ? 'لم يتم إرسال الطلب بعد. أرسل البيانات الناقصة في رسالة واحدة: ' . implode('، ', $missing) . '.'
                 : 'Your order has not been submitted yet. Please send the missing details together in one message: ' . implode(', ', $missing) . '.';
+            $reply = $capturedPrefix . $reply;
             $this->sendSallaDeterministicReply($channel, $conversation, $reply, $detectedLanguage, 'salla_checkout_fields_required');
             return true;
         }
@@ -7434,6 +7444,9 @@ $aiResponse = $intro
             : '';
 
         $displayCity = trim((string) ($checkoutState['delivery_city_name'] ?? $checkoutState['delivery_city'] ?? $checkoutState['city'] ?? ''));
+        if (\App\Services\OrderCheckoutService::isCheckoutCommandText($displayCity)) {
+            $displayCity = '';
+        }
         if ($displayCity !== '' && ctype_digit($displayCity)) {
             $cityRow = \Illuminate\Support\Facades\DB::table('salla_city_reference_cities')
                 ->where('salla_city_id', (int) $displayCity)
@@ -7442,10 +7455,19 @@ $aiResponse = $intro
                 $displayCity = $isArabic
                     ? trim((string) ($cityRow->name_ar ?: $cityRow->name ?: $displayCity))
                     : trim((string) ($cityRow->name_en ?: $cityRow->name ?: $displayCity));
+            } else {
+                // Never show a raw Salla city id to the customer. The city is asked again.
+                $displayCity = '';
             }
         }
         $rawAddress = trim((string) ($checkoutState['address'] ?? $checkoutState['customer_address'] ?? ''));
-        $rawAddress = preg_replace('/^(?:name|الاسم)\s*:\s*[^،,\n]+[،,\s]*/iu', '', $rawAddress) ?? $rawAddress;
+        // Strip label fragments that earlier turns stored inside the address text
+        // ("Name: X", "Building number: 12", ...). Those values are shown as their own lines.
+        $rawAddress = trim((string) preg_replace(
+            '/(?:^|[،,])\s*(?:name|phone|building number|street number|street|floor\/block|block|floor|postal code|district|city|short address|short national address|الاسم|رقم الجوال|رقم المبنى|الرمز البريدي)\s*:\s*[^،,\n]*/iu',
+            '',
+            $rawAddress
+        ), " \t،,");
         $addressParts = array_filter([
             trim($rawAddress),
             !empty($checkoutState['street_number']) ? ($isArabic ? 'رقم الشارع: ' : 'Street: ') . trim((string) $checkoutState['street_number']) : null,

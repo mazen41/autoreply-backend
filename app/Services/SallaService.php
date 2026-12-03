@@ -890,6 +890,14 @@ class SallaService
             return null;
         }
 
+        // A command such as "confirm order" is never a city or an address.
+        if (\App\Services\OrderCheckoutService::isCheckoutCommandText($freeformAddress)) {
+            return null;
+        }
+        if (\App\Services\OrderCheckoutService::isCheckoutCommandText($cityHint)) {
+            $cityHint = '';
+        }
+
         // The delivery address decides the shipping country. The phone number only shows
         // where the SIM is registered, and a customer with an Egyptian number can still
         // ship to Makkah, Saudi Arabia. The phone is used only when the address names no country.

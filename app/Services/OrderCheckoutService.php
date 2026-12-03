@@ -130,6 +130,11 @@ class OrderCheckoutService
     /** Extract a city from free-form address text for city-only geocoding. */
     private function extractDeliveryCity(string $address): ?string
     {
+        // A confirmation or checkout command is never a delivery location, including
+        // its comma-separated parts ("Yes, please confirm" -> "please confirm").
+        if (self::isExplicitOrderConfirmation($address) || self::isCheckoutCommandText($address)) {
+            return null;
+        }
         $cities = [
             'Alexandria' => ['alexandria', 'al iskandariyya', 'iskandariya', 'الإسكندرية'],
             'Cairo' => ['cairo', 'القاهرة'],

@@ -33,4 +33,15 @@ class CheckoutExtractionBoundaryTest extends TestCase
     {
         $this->assertSame('01152879755', $this->extract()['phone']);
     }
+
+    public function test_confirmation_and_chat_text_never_become_a_delivery_city(): void
+    {
+        foreach (['Yes, please confirm', 'I want this one', 'confirm order'] as $text) {
+            $conversation = new Conversation();
+            $conversation->id = 1;
+            $conversation->checkout_state = ['salla_product_id' => '523147668', 'delivery_city' => '1'];
+            $state = (new OrderCheckoutService())->extractAndMergeState($conversation, $text, null, false);
+            $this->assertSame('1', $state['delivery_city'] ?? null, "'{$text}' must not overwrite the resolved city");
+        }
+    }
 }

@@ -1183,6 +1183,8 @@ class OrderCheckoutService
 
         // Only infer an unlabeled building number when it starts the remaining
         // address. Never grab an unrelated number from the middle of a message.
+        // A leading "the address is" / "my address:" lead-in is not address text.
+        $streetAddress = preg_replace('/^\s*(?:(?:the|my|our)\s+)?(?:delivery\s+)?address\s*(?:is|:)\s*/i', '', trim($streetAddress)) ?? $streetAddress;
         if (preg_match('/^\s*(\d{1,5}[A-Za-z]?)\s+(?=\p{L})/u', trim($streetAddress), $m) === 1) {
             $number = $m[1];
             // A five-digit number after "postal code"/"zip" is a postal code, not a building.

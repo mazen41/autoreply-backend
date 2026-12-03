@@ -4,6 +4,9 @@ namespace App\Providers;
 
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
+use Illuminate\Queue\Events\JobProcessed;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 
@@ -22,6 +25,10 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+        // Record when a queued job last finished, for the /health endpoint.
+        Queue::after(function (JobProcessed $event): void {
+            Cache::forever('queue:last_processed_at', now()->toIso8601String());
+        });
         RateLimiter::for('auth', function (Request $request) {
             $route = (string) ($request->route()?->uri() ?? '');
             $ip = (string) $request->ip();

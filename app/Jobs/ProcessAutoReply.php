@@ -703,12 +703,18 @@ class ProcessAutoReply implements ShouldQueue
             : null;
         // Keep the checkout's language for replies such as "1" or "2", which
         // contain no language signal of their own.
+        // The customer's latest message decides the language of replies and summaries.
+        // Only a message with no letters at all (for example "1" or "3") keeps the language
+        // of the checkout so far.
         if (!empty($checkoutState['checkout_language'])
-            && OrderCheckoutService::isExplicitOrderConfirmation((string) $message->content)) {
-            $detectedLanguage = $checkoutState['checkout_language'] === 'arabic' ? 'arabic' : 'english';
-        } elseif (!empty($checkoutState['checkout_language'])
             && !preg_match('/[\p{L}]/u', (string) $message->content)) {
             $detectedLanguage = $checkoutState['checkout_language'] === 'arabic' ? 'arabic' : 'english';
+        }
+        // Only an existing checkout is updated. Writing a key into an empty state would make
+        // a plain conversation look like a checkout.
+        if (is_array($checkoutState) && $checkoutState !== [] && preg_match('/[\p{L}]/u', (string) $message->content)) {
+            // Summaries and refusals read this value, so it must match the latest message.
+            $checkoutState['checkout_language'] = $detectedLanguage === 'arabic' ? 'arabic' : 'english';
         }
 
         // Handle explicit checkout cancellation before product recovery, AI
@@ -2055,9 +2061,27 @@ class ProcessAutoReply implements ShouldQueue
                 (string) ($updatedCheckoutState['delivery_city'] ?? '')
             );
             if (!empty($resolvedShippingForCheckout['city_id'])) {
-                $updatedCheckoutState['delivery_city'] = (string) $resolvedShippingForCheckout['city_id'];
-                $updatedCheckoutState['delivery_country_code'] = $resolvedShippingForCheckout['country_code'] ?? null;
-                $conversation->update(['checkout_state' => $updatedCheckoutState]);
+                $newCityId = (string) $resolvedShippingForCheckout['city_id'];
+                $confirmedCityId = (string) ($checkoutStateBeforeIncoming['delivery_city'] ?? '');
+                // A confirmed city is never replaced by a guess. It changes only when the
+                // customer's latest message names the new city exactly.
+                if ($confirmedCityId !== '' && $newCityId !== $confirmedCityId
+                    && !$this->messageNamesCity((string) $message->content, $newCityId)) {
+                    Log::info('ProcessAutoReply: confirmed delivery city kept', [
+                        'conversation_id' => $conversation->id,
+                        'confirmed_city_id' => $confirmedCityId,
+                        'rejected_city_id' => $newCityId,
+                    ]);
+                } else {
+                    $updatedCheckoutState['delivery_city'] = $newCityId;
+                    $updatedCheckoutState['delivery_country_code'] = $resolvedShippingForCheckout['country_code'] ?? null;
+                    Log::info('ProcessAutoReply: delivery city set', [
+                        'conversation_id' => $conversation->id,
+                        'city_id' => $newCityId,
+                        'city_name' => $this->cityNameForId($newCityId),
+                    ]);
+                    $conversation->update(['checkout_state' => $updatedCheckoutState]);
+                }
             }
         }
 
@@ -6324,17 +6348,37 @@ $aiResponse = $intro
             return true;
         }
 
+        // The summary gate uses the same rule as the confirm step: base fields plus every
+        // field the store has reported as required. Otherwise the summary can look complete
+        // while confirm refuses it.
+        $learnedRequired = (array) ($checkoutState['salla_required_fields'] ?? []);
+        // Only fields the store has reported as required are merged here. The base fields
+        // are already covered by $fieldStatus, and merging them would mark ordinary
+        // conversations incomplete.
+        $storeRequiredMissing = $learnedRequired === []
+            ? []
+            : \App\Services\SallaOrderValidator::storeRequiredMissing($checkoutState, $learnedRequired);
+        if ($storeRequiredMissing !== []) {
+            $fieldStatus['is_complete'] = false;
+            $fieldStatus['missing_fields'] = array_values(array_unique(array_merge(
+                (array) ($fieldStatus['missing_fields'] ?? []),
+                $storeRequiredMissing
+            )));
+        }
+
         if (empty($fieldStatus['is_complete'])) {
             $labels = $detectedLanguage === 'arabic' ? [
                 'full_name' => 'الاسم الكامل', 'phone' => 'رقم الجوال', 'address' => 'عنوان التوصيل',
                 'delivery_city' => 'مدينة التوصيل', 'street_number' => 'رقم الشارع', 'building_number' => 'رقم المبنى',
                 'block' => 'الدور أو الشقة', 'postal_code' => 'الرمز البريدي', 'email' => 'البريد الإلكتروني',
                 'district' => 'الحي', 'short_address' => 'العنوان الوطني المختصر', 'additional_number' => 'الرقم الإضافي للمبنى',
+                'street' => 'اسم الشارع', 'address_line' => 'اسم الشارع',
             ] : [
                 'full_name' => 'full name', 'phone' => 'phone number', 'address' => 'delivery address',
                 'delivery_city' => 'delivery city', 'street_number' => 'street number', 'building_number' => 'building number',
                 'block' => 'block or floor', 'postal_code' => 'postal code', 'email' => 'email address',
                 'district' => 'district', 'short_address' => 'short national address', 'additional_number' => 'additional building number',
+                'street' => 'street name', 'address_line' => 'street name',
             ];
             $missing = array_values(array_filter(array_map(
                 static fn ($field) => $labels[$field] ?? null,
@@ -6499,17 +6543,37 @@ $aiResponse = $intro
             return true;
         }
 
+        // The summary gate uses the same rule as the confirm step: base fields plus every
+        // field the store has reported as required. Otherwise the summary can look complete
+        // while confirm refuses it.
+        $learnedRequired = (array) ($checkoutState['salla_required_fields'] ?? []);
+        // Only fields the store has reported as required are merged here. The base fields
+        // are already covered by $fieldStatus, and merging them would mark ordinary
+        // conversations incomplete.
+        $storeRequiredMissing = $learnedRequired === []
+            ? []
+            : \App\Services\SallaOrderValidator::storeRequiredMissing($checkoutState, $learnedRequired);
+        if ($storeRequiredMissing !== []) {
+            $fieldStatus['is_complete'] = false;
+            $fieldStatus['missing_fields'] = array_values(array_unique(array_merge(
+                (array) ($fieldStatus['missing_fields'] ?? []),
+                $storeRequiredMissing
+            )));
+        }
+
         if (empty($fieldStatus['is_complete'])) {
             $labels = $detectedLanguage === 'arabic' ? [
                 'full_name' => 'الاسم الكامل', 'phone' => 'رقم الجوال', 'address' => 'عنوان التوصيل',
                 'delivery_city' => 'مدينة التوصيل', 'street_number' => 'رقم الشارع', 'building_number' => 'رقم المبنى',
                 'block' => 'الدور أو الشقة', 'postal_code' => 'الرمز البريدي', 'email' => 'البريد الإلكتروني',
                 'district' => 'الحي', 'short_address' => 'العنوان الوطني المختصر', 'additional_number' => 'الرقم الإضافي للمبنى',
+                'street' => 'اسم الشارع', 'address_line' => 'اسم الشارع',
             ] : [
                 'full_name' => 'full name', 'phone' => 'phone number', 'address' => 'delivery address',
                 'delivery_city' => 'delivery city', 'street_number' => 'street number', 'building_number' => 'building number',
                 'block' => 'block or floor', 'postal_code' => 'postal code', 'email' => 'email address',
                 'district' => 'district', 'short_address' => 'short national address', 'additional_number' => 'additional building number',
+                'street' => 'street name', 'address_line' => 'street name',
             ];
             $missing = array_values(array_filter(array_map(
                 static fn ($field) => $labels[$field] ?? null,
@@ -6866,15 +6930,18 @@ $aiResponse = $intro
                         $knownRequired = is_array($conversation->fresh()->checkout_state)
                             ? (array) ($conversation->fresh()->checkout_state['salla_required_fields'] ?? [])
                             : [];
-                        // Replace, don't accumulate: Salla's latest rejection is the current
-                        // truth. Accumulating kept fields the store had stopped requiring.
+                        // Accumulate: the store reported these fields as required, and asking for them
+                        // one rejection at a time made the customer answer across several confirms.
+                        // Fields the customer has already supplied are not asked again (see the
+                        // missing-field check), so keeping them does no harm.
                         $latestRejected = array_values(array_diff(
                             array_unique((array) $sallaRes['missing_fields']),
                             ['geo_coordinates']
                         ));
-                        $mergedRequired = $latestRejected !== []
-                            ? $latestRejected
-                            : array_values(array_diff($knownRequired, ['geo_coordinates']));
+                        $mergedRequired = array_values(array_diff(
+                            array_unique(array_merge($knownRequired, $latestRejected)),
+                            ['geo_coordinates']
+                        ));
                         $stateWithRequired = is_array($conversation->fresh()->checkout_state) ? $conversation->fresh()->checkout_state : [];
                         $stateWithRequired['salla_required_fields'] = $mergedRequired;
                         $stateWithRequired['confirmation_state'] = 'collecting_info';
@@ -7470,7 +7537,7 @@ $aiResponse = $intro
         ), " \t،,");
         $addressParts = array_filter([
             trim($rawAddress),
-            !empty($checkoutState['street_number']) ? ($isArabic ? 'رقم الشارع: ' : 'Street: ') . trim((string) $checkoutState['street_number']) : null,
+            !empty($checkoutState['street_number']) ? ($isArabic ? 'رقم الشارع: ' : 'Street number: ') . trim((string) $checkoutState['street_number']) : null,
             !empty($checkoutState['block']) ? ($isArabic ? 'الدور/الشقة: ' : 'Floor/Block: ') . trim((string) $checkoutState['block']) : null,
             !empty($checkoutState['short_address']) ? ($isArabic ? 'العنوان الوطني المختصر: ' : 'Short address: ') . trim((string) $checkoutState['short_address']) : null,
             !empty($checkoutState['building_number']) ? ($isArabic ? 'رقم المبنى: ' : 'Building number: ') . trim((string) $checkoutState['building_number']) : null,
@@ -7517,6 +7584,37 @@ $aiResponse = $intro
             . ($commerceChannel?->type === 'salla' && !$showShippingQuote
                 ? "Delivery cost could not be confirmed yet. The store team will confirm the total before placing the order.\nReply “confirm order” to place it, or “cancel” to stop."
                 : 'Reply “confirm order” to place it, or “cancel” to stop.');
+    }
+
+    /** True when the text names the given Salla city exactly, in English or Arabic. */
+    private function messageNamesCity(string $text, string $cityId): bool
+    {
+        $names = \Illuminate\Support\Facades\DB::table('salla_city_reference_cities')
+            ->where('salla_city_id', (int) $cityId)
+            ->first(['name', 'name_en', 'name_ar']);
+        if (!$names) {
+            return false;
+        }
+
+        $haystack = mb_strtolower($text);
+        foreach ([$names->name, $names->name_en, $names->name_ar] as $candidate) {
+            $candidate = trim((string) $candidate);
+            if (mb_strlen($candidate) >= 3 && str_contains($haystack, mb_strtolower($candidate))) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** Display name for a Salla city id, or null when the reference table does not know it. */
+    private function cityNameForId(string $cityId): ?string
+    {
+        $row = \Illuminate\Support\Facades\DB::table('salla_city_reference_cities')
+            ->where('salla_city_id', (int) $cityId)
+            ->first(['name', 'name_en']);
+
+        return $row ? (trim((string) ($row->name_en ?: $row->name)) ?: null) : null;
     }
 
     /** Keep Shopify's useful validation details in logs without exposing checkout PII. */

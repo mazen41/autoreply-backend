@@ -42,7 +42,38 @@ class SallaOrderValidator
         return $missing;
     }
 
+    /**
+     * Fields the store has reported as required that still have no value.
+     * The street is satisfied by any typed address text, so a store that asks for
+     * "street" is not asked again when the customer has already given an address.
+     *
+     * @param  array $data          Checkout state or order input.
+     * @param  array $learnedRequired Field names the store reported as required.
+     * @return array<int, string>
+     */
+    public static function storeRequiredMissing(array $data, array $learnedRequired): array
+    {
+        $missing = [];
+        foreach (array_values(array_unique(array_filter($learnedRequired, 'is_string'))) as $field) {
+            if (in_array($field, ['street', 'address_line', 'street_name'], true)) {
+                $hasStreetText = self::isFilled($data['address_line'] ?? null)
+                    || self::isFilled($data['street_name'] ?? null)
+                    || self::isFilled($data['address'] ?? null);
+                if (!$hasStreetText) {
+                    $missing[] = $field;
+                }
+                continue;
+            }
+            if (!self::hasValue($data, $field)) {
+                $missing[] = $field;
+            }
+        }
+
+        return $missing;
+    }
+
     private static function hasValue(array $data, string $field): bool
+
     {
         $keys = self::ALIASES[$field] ?? [$field];
 

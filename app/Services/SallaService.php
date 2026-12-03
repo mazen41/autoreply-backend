@@ -1020,7 +1020,16 @@ class SallaService
             $cities = $catalogHealthy && $countryId
                 ? DB::table('salla_city_reference_cities')->where('country_id', $countryId)->get()
                 : collect();
-            $matchedCityId = $this->findFuzzyCityMatch($cities, $normalizedAddress);
+            // Fuzzy matches are never applied automatically: they can pick an unrelated
+            // city (for example "Al Buwer" for a Riyadh address). The customer must name the
+            // city. The candidate is logged only, so the summary can ask for confirmation.
+            $fuzzyCandidate = $this->findFuzzyCityMatch($cities, $normalizedAddress);
+            if ($fuzzyCandidate) {
+                Log::info('SallaService: fuzzy city candidate ignored, customer must confirm city', [
+                    'channel_id' => $channel->id,
+                    'candidate_city_id' => $fuzzyCandidate,
+                ]);
+            }
         }
 
         if (!$matchedCityId && $countryCode !== 'SA') {
@@ -1051,7 +1060,8 @@ class SallaService
                 }
                 if (!$matchedCityId) {
                     $allSaCities = DB::table('salla_city_reference_cities')->where('country_id', $saCatalog->country_id)->get();
-                    $fuzzyMatched = $this->findFuzzyCityMatch($allSaCities, $normalizedAddress);
+                    // Automatic fuzzy matching is disabled (see above). Exact names only.
+                    $fuzzyMatched = null;
                     if ($fuzzyMatched) {
                         $matchedCityId = $fuzzyMatched;
                         $countryCode = 'SA';
@@ -1631,10 +1641,10 @@ class SallaService
             // country list forced fields some stores do not need, and geo_coordinates
             // is never typed by the customer, so it must not block checkout.
             $requiredFields = array_values(array_filter($requiredFields, static fn ($field) => is_string($field) && $field !== ''));
-            $presubmitMissing = SallaOrderValidator::missingFields(
-                $data,
-                $requiredFields
-            );
+            $presubmitMissing = array_values(array_unique(array_merge(
+                SallaOrderValidator::missingFields($data),
+                SallaOrderValidator::storeRequiredMissing($data, $requiredFields)
+            )));
             if ($presubmitMissing !== []) {
                 Log::info('SALLA_PRESUBMIT_MISSING_FIELDS', [
                     'channel_id' => $channel->id,

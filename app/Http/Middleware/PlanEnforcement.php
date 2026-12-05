@@ -25,9 +25,16 @@ class PlanEnforcement
         $usageMeter = app(UsageMeter::class);
         $subscription = $usageMeter->subscriptionFor($business);
         if (!$subscription || !$subscription->package) {
+            // Allow connecting channels for workspaces on the free plan or without a paid subscription;
+            // enforce the paywall on usage limits (e.g., max_monthly_messages) rather than channel connection.
+            if ($limitType === 'max_channels') {
+                return $next($request);
+            }
+
             return response()->json([
-                'message' => 'Choose a paid plan to continue using this workspace.',
+                'message' => "An active paid plan is required to use {$this->getLimitLabel($limitType)} in this workspace. Please choose a plan at /pricing.",
                 'error_code' => 'PLAN_REQUIRED',
+                'limit_type' => $limitType,
                 'upgrade_url' => '/pricing',
             ], 402);
         }
